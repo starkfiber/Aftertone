@@ -45,20 +45,6 @@ fn text(utf8)
  return send1(class_named("NSString"), "stringWithUTF8String:", utf8)
 end
 
-fn dialog(title, message, primary, alternate)
- let alert = send0(class_named("NSAlert"), "new")
- do send1(alert, "setMessageText:", text(title))
- do send1(alert, "setInformativeText:", text(message))
- do send1(alert, "addButtonWithTitle:", text(primary))
- if alternate != 0
-  do send1(alert, "addButtonWithTitle:", text(alternate))
- end
- do send1(send0(alert, "window"), "setTitle:", text("Aftertone"))
- let result = send0(alert, "runModal")
- do send0(alert, "release")
- return result
-end
-
 fn audio_api()
  return buffer("audio_api", 128)
 end
@@ -78,8 +64,11 @@ fn bind_audio(core, toolbox)
  do store64(api+80, symbol(toolbox, "ExtAudioFileSetProperty"))
  do store64(api+88, symbol(toolbox, "ExtAudioFileWriteAsync"))
  do store64(api+96, symbol(toolbox, "ExtAudioFileDispose"))
+ do store64(api+104, symbol(toolbox, "AudioFileOpenURL"))
+ do store64(api+112, symbol(toolbox, "AudioFileGetProperty"))
+ do store64(api+120, symbol(toolbox, "AudioFileClose"))
  let offset = 0
- while offset < 104
+ while offset < 128
   if load64(api+offset) == 0
    return 1
   end
@@ -88,12 +77,72 @@ fn bind_audio(core, toolbox)
  return 0
 end
 
-# Capture state layout. The control thread reads callback fields only after the
-# audio device stops and detaches its IOProc.
-# 0 tap, 4 aggregate, 8 IOProc, 16 file, 24 writer, 32 frames,
-# 40 bytes per frame per buffer, 44 buffer count, 48 write error, 52 signal.
+# Callback-owned state. Frame count, signal, and waveform samples are the
+# only fields shared with the UI during capture, via aligned atomic words.
+# 56 rate, 64 expected sample position, 72 valid clock, 80 discontinuities,
+# 88 untimed buffers, 96 published waveform sequence, 104 audible flag.
 fn capture_state()
- return buffer("capture_state", 56)
+ return buffer("capture_state", 112)
+end
+
+fn waveform_ring()
+ return buffer("waveform_ring", 2048)
+end
+
+fn positive_integer(bits)
+ let exponent = (bits>>52)&2047
+ if (exponent < 1023) | (exponent > 1074) | ((bits>>63) != 0)
+  return 0
+ end
+ return ((bits&4503599627370495)|4503599627370496)>>(1075-exponent)
+end
+
+fn track_clock(state, time, frames)
+ if any(time == 0, (load32(time+56)&1) == 0)
+  do store64(state+72,0)
+  do store64(state+88,load64(state+88)+1)
+  return 0
+ end
+ let raw = load64(time)
+ let sample = positive_integer(raw)
+ if (raw>>63) != 0
+  set sample = 0-positive_integer(raw & 9223372036854775807)
+ end
+ if all(load64(state+72), load64(state+64) != sample)
+  do store64(state+80,load64(state+80)+1)
+ end
+ do store64(state+64,sample+frames)
+ do store64(state+72,1)
+ return 0
+end
+
+fn publish_waveform(state, input, frames, stride, planar)
+ let left = load64(input+16)
+ let right = left+4
+ if planar
+  set right = load64(input+32)
+ end
+ let frame = 0
+ let left_peak = 0
+ let right_peak = 0
+ while frame < frames
+  let a = load32(left+frame*stride)&0x7fffffff
+  let b = load32(right+frame*stride)&0x7fffffff
+  if (a > left_peak) & (a <= 0x7f800000)
+   set left_peak = a
+  end
+  if (b > right_peak) & (b <= 0x7f800000)
+   set right_peak = b
+  end
+  set frame = frame+1
+ end
+ if (left_peak|right_peak) != 0
+  do atomic_store64(state+104,1)
+ end
+ let sequence = atomic_load64(state+96)
+ do atomic_store64(waveform_ring()+(sequence&255)*8,left_peak|(right_peak<<32))
+ do atomic_store64(state+96,sequence+1)
+ return 0
 end
 
 fn capture_callback(device, now, input, input_time, output, output_time, state)
@@ -128,17 +177,9 @@ fn capture_callback(device, now, input, input_time, output, output_time, state)
   do store32(state+48, status)
   return 0
  end
- if load32(state+52) == 0
-  let samples = load64(input+16)
-  let offset = 0
-  while all(offset < byte_count, load32(state+52) == 0)
-   if (load32(samples+offset) & 2147483647) != 0
-    do store32(state+52, 1)
-   end
-   set offset = offset+4
-  end
- end
- do store64(state+32, load64(state+32)+frames)
+ do track_clock(state,input_time,frames)
+ do publish_waveform(state,input,frames,frame_bytes,count==2)
+ do atomic_store64(state+32,atomic_load64(state+32)+frames)
  return 0
 end
 
@@ -163,7 +204,7 @@ end
 fn prepare_capture(destination)
  let api = audio_api()
  let state = capture_state()
- do fill_zero(state, 56)
+ do fill_zero(state, 112)
  let description = send1(send0(class_named("CATapDescription"), "alloc"), "initStereoGlobalTapButExcludeProcesses:", send0(class_named("NSArray"), "array"))
  if description == 0
   return 1
@@ -198,6 +239,7 @@ fn prepare_capture(destination)
  end
  do store32(state+40, bytes)
  do store32(state+44, 1+planar)
+ do store64(state+56,positive_integer(load64(format)))
 
  set status = native_call(load64(api+16), properties, state+4)
  if (status & 4294967295) != 0
@@ -270,85 +312,86 @@ fn close_capture(started)
  return status | detached | removed
 end
 
-fn record()
- let manager = send0(class_named("NSFileManager"), "defaultManager")
- let folders = send2(manager, "URLsForDirectory:inDomains:", 18, 1)
- let music = send0(folders, "firstObject")
- let directory = send1(music, "URLByAppendingPathComponent:", text("Aftertone"))
- if any(directory == 0, send4(manager, "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", directory, 1, 0, 0) == 0)
-  do dialog("Folder unavailable", "Aftertone could not open its recording folder in Music.", "Done", 0)
-  return 1
- end
- let uid = send0(send0(class_named("NSUUID"), "UUID"), "UUIDString")
- let draft = send1(send1(send1(directory, "URLByAppendingPathComponent:", uid), "URLByAppendingPathExtension:", text("partial")), "URLByAppendingPathExtension:", text("caf"))
- let final = send1(send1(directory, "URLByAppendingPathComponent:", uid), "URLByAppendingPathExtension:", text("caf"))
- let prepared = prepare_capture(draft)
- if prepared != 0
-  let cleanup = close_capture(0)
-  if cleanup == 0
-   do send2(manager, "removeItemAtURL:error:", draft, 0)
-  end
-  let error_line = buffer("capture_error_line", 3)
-  do store8(error_line, 48+(prepared//10))
-  do store8(error_line+1, 48+(prepared-(prepared//10)*10))
-  do store8(error_line+2, 10)
-  do write(2, "Capture setup stage: ", 21)
-  do write(2, error_line, 3)
-  do dialog("Could not start recording", "Check the output device and system audio recording permission.", "Done", 0)
-  return 2
- end
- do dialog("Recording system audio", "Play audio on your Mac. Aftertone saves the stereo mix as 32-bit float CAF.", "Stop and Save", 0)
- let closed = close_capture(1)
- let state = capture_state()
- if closed != 0
-  do dialog("Could not finalize recording", "A partial CAF may be available in Music → Aftertone.", "Done", 0)
-  return 3
- end
- if load64(state+32) == 0
-  do send2(manager, "removeItemAtURL:error:", draft, 0)
-  do dialog("No frames captured", "Play system audio while recording and check system audio recording permission.", "Done", 0)
-  return 4
- end
- if send3(manager, "moveItemAtURL:toURL:error:", draft, final, 0) == 0
-  do dialog("Could not rename the take", "The partial CAF is in Music → Aftertone.", "Done", 0)
-  return 5
- end
- if load32(state+48) != 0
-  do dialog("Partial recording saved", "The audio writer stopped early. The CAF is in Music → Aftertone.", "Done", 0)
-  return 6
- end
- if load32(state+52) == 0
-  do dialog("Silent recording saved", "The CAF is in Music → Aftertone.", "Done", 0)
-  return 0
- end
- do dialog("Recording saved", "The CAF is in Music → Aftertone.", "Done", 0)
- return 0
-end
-
 fn main(argc, argv)
- let appkit = library("/System/Library/Frameworks/AppKit.framework/AppKit")
+ let foundation = library("/System/Library/Frameworks/Foundation.framework/Foundation")
  let objc = library("/usr/lib/libobjc.A.dylib")
- let core = library("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
- let toolbox = library("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
- if (appkit == 0) | (objc == 0) | (core == 0) | (toolbox == 0)
+ if (foundation == 0) | (objc == 0)
   return 20
  end
  let api = objc_api()
  do store64(api, symbol(objc, "objc_msgSend"))
  do store64(api+8, symbol(objc, "sel_registerName"))
  do store64(api+16, symbol(objc, "objc_getClass"))
- if (load64(api) == 0) | (load64(api+8) == 0) | (load64(api+16) == 0) | (bind_audio(core, toolbox) != 0)
+ if (load64(api) == 0) | (load64(api+8) == 0) | (load64(api+16) == 0)
   return 21
  end
  let pool = send0(class_named("NSAutoreleasePool"), "new")
- let app = send0(class_named("NSApplication"), "sharedApplication")
- do send1(app, "setActivationPolicy:", 0)
- do send0(app, "finishLaunching")
- do send1(app, "activateIgnoringOtherApps:", 1)
  let result = 0
- if dialog("Aftertone", "Record the sound playing on this Mac.", "Start Recording", "Quit") == 1000
-  set result = record()
+ if argc == 1
+  set result = run_app(0)
+ else
+  let command = text(load64(argv+8))
+  if all(argc == 2, send1(command, "isEqualToString:", text("list")))
+   let listed = recording_list()
+   if any(json_write(listed) == 0, get(listed, "error") != 0)
+    set result = 1
+   end
+  else
+   set result = run_command(argc,argv,command)
+  end
  end
  do send0(pool, "drain")
  return result
+end
+
+fn run_app(control)
+ let appkit = library("/System/Library/Frameworks/AppKit.framework/AppKit")
+ let core = library("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+ let toolbox = library("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
+ if (appkit == 0) | (core == 0) | (toolbox == 0)
+  return 20
+ end
+ if bind_audio(core, toolbox) != 0
+  return 21
+ end
+ return studio_run(control)
+end
+
+fn run_command(argc,argv,command)
+ if all(argc==2,send1(command,"isEqualToString:",text("--control")))
+  return run_app(1)
+ end
+ if send1(command,"isEqualToString:",text("mcp"))
+  if argc==2
+   return run_mcp()
+  end
+  if all(argc==3,send1(text(load64(argv+16)),"isEqualToString:",text("--control")))
+   do store64(mcp_control(),1)
+   return run_mcp()
+  end
+ end
+ if send1(command,"isEqualToString:",text("trim"))
+  return export_edit(1,argc,argv)
+ end
+ if send1(command,"isEqualToString:",text("join"))
+  return export_edit(2,argc,argv)
+ end
+ if send1(command,"isEqualToString:",text("mix"))
+  return export_edit(3,argc,argv)
+ end
+ if send1(command,"isEqualToString:",text("normalize"))
+  return export_edit(4,argc,argv)
+ end
+ if send1(command,"isEqualToString:",text("split"))
+  return export_edit(5,argc,argv)
+ end
+ let operation=control_code(command)
+ if all(argc==2,operation!=0)
+  let result=call_local(operation)
+  return any(json_write(result)==0,get(result,"error")!=0)
+ end
+ let usage=text("Usage: Aftertone [--control|list|status|start|mark|stop|mcp [--control]]")
+ do write_all(2,send0(usage,"UTF8String"),send0(usage,"length"))
+ do write_all(2,"\n",1)
+ return 2
 end

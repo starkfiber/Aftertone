@@ -1,0 +1,309 @@
+# Concatenated after the systems profile by Scripts/build.sh.
+
+fn recordings_directory(manager)
+ let directories = send2(manager, "URLsForDirectory:inDomains:", 18, 1)
+ return send1(send0(directories, "firstObject"), "URLByAppendingPathComponent:", text("Aftertone"))
+end
+
+fn dictionary()
+ return send0(class_named("NSMutableDictionary"), "dictionary")
+end
+
+fn put(target, key, value)
+ return send2(target, "setObject:forKey:", value, text(key))
+end
+
+fn get(target, key)
+ return send1(target, "objectForKey:", text(key))
+end
+
+fn number(value)
+ return send1(class_named("NSNumber"), "numberWithLongLong:", value)
+end
+
+fn boolean(value)
+ return send1(class_named("NSNumber"), "numberWithBool:", value)
+end
+
+fn failure(message)
+ let result = dictionary()
+ do put(result, "error", text(message))
+ return result
+end
+
+fn recording_list()
+ let manager = send0(class_named("NSFileManager"), "defaultManager")
+ let folder = recordings_directory(manager)
+ let result = dictionary()
+ let rows = send0(class_named("NSMutableArray"), "array")
+ if folder == 0
+  return failure("Music directory unavailable")
+ end
+ let folder_path = send0(folder, "path")
+ let exists = send1(manager, "fileExistsAtPath:", folder_path)
+ if exists != 0
+  let items = send4(manager, "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:", folder, 0, 4, 0)
+  if items == 0
+   return failure("Cannot read the Aftertone recordings folder")
+  end
+  let index = 0
+  let count = send0(items, "count")
+  while index < count
+   let url = send1(items, "objectAtIndex:", index)
+   let name = send0(url, "lastPathComponent")
+   if all(send1(name, "hasSuffix:", text(".caf")), send1(name, "hasSuffix:", text(".partial.caf")) == 0)
+    let attributes = send2(manager, "attributesOfItemAtPath:error:", send0(url, "path"), 0)
+    if send1(get(attributes, "NSFileType"), "isEqualToString:", text("NSFileTypeRegular"))
+     let modified = get(attributes,"NSFileModificationDate")
+     let row = dictionary()
+     do put(row,"name",name)
+     if modified==0
+      set modified=send0(class_named("NSDate"),"distantPast")
+     end
+     do put(row,"modified",modified)
+     do send1(rows,"addObject:",row)
+    end
+   end
+   set index = index+1
+  end
+ end
+ let desc = class_named("NSSortDescriptor")
+ let sort_date = send2(desc,"sortDescriptorWithKey:ascending:",text("modified"),0)
+ let sort_name = send2(desc,"sortDescriptorWithKey:ascending:",text("name"),1)
+ let ordering = send1(class_named("NSMutableArray"),"arrayWithObject:",sort_date)
+ do send1(ordering,"addObject:",sort_name)
+ do send1(rows,"sortUsingDescriptors:",ordering)
+ do put(result, "directory", folder_path)
+ do put(result, "recordings", send1(rows,"valueForKey:",text("name")))
+ return result
+end
+
+fn write_all(fd, bytes, size)
+ let offset = 0
+ while offset < size
+  let written = write(fd, bytes+offset, size-offset)
+  if written != 18446744073709551612
+   if (written == 0) | ((written >> 63) != 0)
+    return 0
+   end
+   set offset = offset+written
+  end
+ end
+ return 1
+end
+
+fn json_data(value)
+ return send3(class_named("NSJSONSerialization"), "dataWithJSONObject:options:error:", value, 0, 0)
+end
+
+fn json_parse(bytes, count)
+ let data = send2(class_named("NSData"), "dataWithBytes:length:", bytes, count)
+ return send3(class_named("NSJSONSerialization"), "JSONObjectWithData:options:error:", data, 0, 0)
+end
+
+fn json_write(value)
+ let data = json_data(value)
+ if data == 0
+  return 0
+ end
+ return all(write_all(1, send0(data, "bytes"), send0(data, "length")), write_all(1, "\n", 1))
+end
+
+fn mcp_response(id, key, value)
+ let response = dictionary()
+ do put(response, "jsonrpc", text("2.0"))
+ do put(response, "id", id)
+ do put(response, key, value)
+ return json_write(response)
+end
+
+fn mcp_error(id, code, message)
+ let error = dictionary()
+ do put(error, "code", number(code))
+ do put(error, "message", text(message))
+ return mcp_response(id, "error", error)
+end
+
+fn mcp_control()
+ return buffer("mcp_control_flag",8)
+end
+
+fn mcp_tool(name,description,readonly)
+ let tool=dictionary()
+ do put(tool,"name",text(name))
+ do put(tool,"description",text(description))
+ let schema=dictionary()
+ do put(schema,"type",text("object"))
+ do put(schema,"properties",dictionary())
+ do put(schema,"additionalProperties",boolean(0))
+ do put(tool,"inputSchema",schema)
+ let annotation=dictionary()
+ do put(annotation,"readOnlyHint",boolean(readonly))
+ do put(annotation,"destructiveHint",boolean(0))
+ do put(tool,"annotations",annotation)
+ return tool
+end
+
+fn mcp_tools()
+ let tools=send0(class_named("NSMutableArray"),"array")
+ do send1(tools,"addObject:",mcp_tool("list_recordings","List saved Aftertone CAF takes.",1))
+ if load64(mcp_control())
+  do send1(tools,"addObject:",mcp_tool("status","Read the active Aftertone session.",1))
+  do send1(tools,"addObject:",mcp_tool("start","Start capturing system audio on this Mac.",0))
+  do send1(tools,"addObject:",mcp_tool("mark","Place a marker in the current recording.",0))
+  do send1(tools,"addObject:",mcp_tool("stop","Stop and save the current recording.",0))
+ end
+ let response=dictionary()
+ do put(response,"tools",tools)
+ return response
+end
+
+fn mcp_call(params)
+ if send1(params, "isKindOfClass:", class_named("NSDictionary")) == 0
+  return 0
+ end
+ let name = get(params, "name")
+ let args = get(params, "arguments")
+ if send1(name, "isKindOfClass:", class_named("NSString")) == 0
+  return 0
+ end
+ if args != 0
+  if any(send1(args, "isKindOfClass:", class_named("NSDictionary")) == 0, send0(args, "count") != 0)
+   return 0
+  end
+ end
+ let result=0
+ if send1(name,"isEqualToString:",text("list_recordings"))
+  set result=recording_list()
+ else
+  let op=control_code(name)
+  if all(load64(mcp_control()),op!=0)
+   set result=call_local(op)
+  else
+   return 0
+  end
+ end
+ let encoded = json_data(result)
+ let message = send2(send0(class_named("NSString"), "alloc"), "initWithData:encoding:", encoded, 4)
+ let item = dictionary()
+ do put(item, "type", text("text"))
+ do put(item, "text", message)
+ do send0(message, "release")
+ let response = dictionary()
+ do put(response, "content", send1(class_named("NSArray"), "arrayWithObject:", item))
+ do put(response, "structuredContent", result)
+ do put(response, "isError", boolean(get(result, "error") != 0))
+ return response
+end
+
+fn mcp_initialize(params)
+ let version = 0
+ if send1(params, "isKindOfClass:", class_named("NSDictionary"))
+  set version = get(params, "protocolVersion")
+ end
+ let chosen = text("2025-11-25")
+ if send1(version, "isKindOfClass:", class_named("NSString"))
+  if send1(version, "isEqualToString:", text("2025-06-18"))
+   set chosen = version
+  end
+ end
+ let result = dictionary()
+ let capabilities = dictionary()
+ let server = dictionary()
+ do put(capabilities, "tools", dictionary())
+ do put(server, "name", text("aftertone"))
+ do put(server, "version", text("0.2.0-dev"))
+ do put(result, "protocolVersion", chosen)
+ do put(result, "capabilities", capabilities)
+ do put(result, "serverInfo", server)
+ return result
+end
+
+fn mcp_handle(request, initialized)
+ let null = send0(class_named("NSNull"), "null")
+ if request == 0
+  return mcp_error(null, 18446744073709518916, "Parse error")
+ end
+ if send1(request, "isKindOfClass:", class_named("NSDictionary")) == 0
+  return mcp_error(null, 18446744073709519016, "Invalid request")
+ end
+ let id = get(request, "id")
+ let method = get(request, "method")
+ let protocol = get(request, "jsonrpc")
+ if (send1(method, "isKindOfClass:", class_named("NSString")) == 0) | (send1(protocol, "isKindOfClass:", class_named("NSString")) == 0)
+  return mcp_error(null, 18446744073709519016, "Invalid request")
+ end
+ if send1(protocol, "isEqualToString:", text("2.0")) == 0
+  return mcp_error(null, 18446744073709519016, "Invalid request")
+ end
+ if id == 0
+  if all(load64(initialized) == 1, send1(method, "isEqualToString:", text("notifications/initialized")))
+   do store64(initialized, 2)
+  end
+  return 1
+ end
+ if (send1(id, "isKindOfClass:", class_named("NSString")) | send1(id, "isKindOfClass:", class_named("NSNumber"))) == 0
+  return mcp_error(null, 18446744073709519016, "Invalid request identifier")
+ end
+ if send1(method, "isEqualToString:", text("initialize"))
+  do store64(initialized, 1)
+  return mcp_response(id, "result", mcp_initialize(get(request, "params")))
+ end
+ if send1(method, "isEqualToString:", text("ping"))
+  return mcp_response(id, "result", dictionary())
+ end
+ if load64(initialized) != 2
+  return mcp_error(id, 18446744073709519614, "Server not initialized")
+ end
+ if send1(method, "isEqualToString:", text("tools/list"))
+  return mcp_response(id, "result", mcp_tools())
+ end
+ if send1(method, "isEqualToString:", text("tools/call"))
+  let result = mcp_call(get(request, "params"))
+  if result != 0
+   return mcp_response(id, "result", result)
+  end
+  return mcp_error(id, 18446744073709519014, "Unknown tool or invalid arguments")
+ end
+ return mcp_error(id, 18446744073709519015, "Method not found")
+end
+
+fn run_mcp()
+ let line = buffer("mcp_line", 8192)
+ let incoming = buffer("mcp_incoming", 4096)
+ let initialized = buffer("mcp_initialized", 8)
+ let used = 0
+ while 1
+  let count = read(0, incoming, 4096)
+  if count == 0
+   return used != 0
+  end
+  if (count >> 63) != 0
+   if count != 18446744073709551612
+    return 1
+   end
+  else
+   let index = 0
+   while index < count
+    let byte = load8(incoming+index)
+    if byte == 10
+     let pool = send0(class_named("NSAutoreleasePool"), "new")
+     let succeeded = mcp_handle(json_parse(line, used), initialized)
+     do send0(pool, "drain")
+     if succeeded == 0
+      return 1
+     end
+     set used = 0
+    else
+     if used == 8192
+      return 1
+     end
+     do store8(line+used, byte)
+     set used = used+1
+    end
+    set index = index+1
+   end
+  end
+ end
+ return 0
+end

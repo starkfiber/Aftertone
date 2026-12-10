@@ -1,0 +1,934 @@
+# Native studio window and waveform. UI objects are touched on the main thread.
+fn ui()
+ return buffer("studio_ui", 208)
+end
+
+fn float_bits(value)
+ if value == 0
+  return 0
+ end
+ let exponent = 0
+ let reduced = value
+ while reduced > 1
+  set reduced = reduced>>1
+  set exponent = exponent+1
+ end
+ return ((1023+exponent)<<52)|((value<<(52-exponent))&4503599627370495)
+end
+
+fn fraction(color)
+ if color == 0
+  return 0
+ end
+ return float_bits((color<<24)//255)-(24<<52)
+end
+
+fn frame(view, x, y, width, height)
+ return native_fp4(load64(objc_api()),float_bits(x),float_bits(y),float_bits(width),float_bits(height),view,selector("setFrame:"))
+end
+
+fn scalar(object, method, value)
+ return native_fp4(load64(objc_api()),float_bits(value),0,0,0,object,selector(method))
+end
+
+fn font(size, weight, mono)
+ let family = "systemFontOfSize:weight:"
+ if mono
+  set family = "monospacedDigitSystemFontOfSize:weight:"
+ end
+ return native_fp4(load64(objc_api()),float_bits(size),weight,0,0,class_named("NSFont"),selector(family))
+end
+
+fn color(hex)
+ return native_fp4(load64(objc_api()),fraction((hex>>16)&255),fraction((hex>>8)&255),fraction(hex&255),float_bits(1),class_named("NSColor"),selector("colorWithSRGBRed:green:blue:alpha:"))
+end
+
+fn background(view, hex, radius)
+ do send1(view,"setWantsLayer:",1)
+ let layer = send0(view,"layer")
+ do send1(layer,"setBackgroundColor:",send0(color(hex),"CGColor"))
+ do scalar(layer,"setCornerRadius:",radius)
+ return 0
+end
+
+fn attach(parent, child, x, y, width, height)
+ do frame(child,x,y,width,height)
+ do send1(parent,"addSubview:",child)
+ return child
+end
+
+fn panel(parent, x, y, width, height, hex, radius)
+ let child = send0(class_named("NSView"),"new")
+ do attach(parent,child,x,y,width,height)
+ do background(child,hex,radius)
+ do send0(child,"release")
+ return child
+end
+
+fn label(parent, caption, x, y, width, height, points, hex)
+ let field = send1(class_named("NSTextField"),"labelWithString:",text(caption))
+ do send1(field,"setTextColor:",color(hex))
+ do send1(field,"setFont:",font(points,0,0))
+ do send1(field,"setLineBreakMode:",4)
+ return attach(parent,field,x,y,width,height)
+end
+
+fn title_style(control, caption, hex, points, weight)
+ let styles = dictionary()
+ do put(styles,"NSColor",color(hex))
+ do put(styles,"NSFont",font(points,weight,0))
+ let styled = send2(send0(class_named("NSAttributedString"),"alloc"),"initWithString:attributes:",text(caption),styles)
+ do send1(control,"setAttributedTitle:",styled)
+ do send0(styled,"release")
+ return 0
+end
+
+fn button(parent, caption, action, x, y, width, height, hex)
+ let btn = send3(class_named("NSButton"),"buttonWithTitle:target:action:",text(caption),load64(ui()+8),selector(action))
+ do attach(parent,btn,x,y,width,height)
+ do send1(btn,"setBordered:",0)
+ do background(btn,hex,8)
+ do title_style(btn,caption,0xf0f2f8,13,0x3fd0000000000000)
+ return btn
+end
+
+fn set_label(field, string)
+ return send1(field,"setStringValue:",text(string))
+end
+
+fn history()
+ return buffer("display_history", 1040)
+end
+
+fn reset_history()
+ do fill_zero(history(),1040)
+ return 0
+end
+
+fn scope_bitmap()
+ return buffer("wave_bmp", 580662)
+end
+
+fn scope_backplate()
+ return buffer("wave_backplate", 580608)
+end
+
+fn build_wave_backplate()
+ let bmp = scope_bitmap()
+ let base = scope_backplate()
+ do store8(bmp,66)
+ do store8(bmp+1,77)
+ do store32(bmp+2,580662)
+ do store32(bmp+10,54)
+ do store32(bmp+14,40)
+ do store32(bmp+18,756)
+ do store32(bmp+22,192)
+ do store8(bmp+26,1)
+ do store8(bmp+28,32)
+ do store32(bmp+34,580608)
+ let row = 0
+ while row < 192
+  let x = 0
+  while x < 756
+   let shade = 0x101520
+   if (x-(x//63)*63 == 0) | (row-(row//24)*24 == 0)
+    set shade = 0x1e2738
+   end
+   if (row==48) | (row==144)
+    set shade = 0x314057
+   end
+   do store32(base+(row*756+x)*4,shade)
+   set x = x+1
+  end
+  set row = row+1
+ end
+ return 0
+end
+
+fn peak_height(bits)
+ let exponent = (bits>>23)&255
+ if exponent < 112
+  return 1
+ end
+ if exponent >= 127
+  return 42
+ end
+ let linear = ((bits&0x7fffff)|0x800000)>>(142-exponent)
+ if linear < 32
+  return 1+(linear*20)//32
+ end
+ return 21+((linear-32)*21)//223
+end
+
+fn stroke_peak(pixel, x, center, height, tint)
+ let y = center-height
+ while y <= center+height
+  do store32(pixel+(y*756+x)*4,tint)
+  do store32(pixel+(y*756+x+1)*4,tint)
+  set y = y+1
+ end
+ return 0
+end
+
+fn sample_history()
+ let h = history()
+ let end = atomic_load64(capture_state()+96)
+ let beginning = load64(h+1032)
+ if end-beginning > 256
+  set beginning = end-256
+ end
+ let left = 0
+ let right = 0
+ while beginning < end
+  let pair = atomic_load64(waveform_ring()+(beginning&255)*8)
+  let a = pair&4294967295
+  let b = pair>>32
+  if a > left
+   set left = a
+  end
+  if b > right
+   set right = b
+  end
+  set beginning = beginning+1
+ end
+ do store64(h+1032,end)
+ let position = load64(h+1024)
+ do store64(h+(position&127)*8,left|(right<<32))
+ do store64(h+1024,position+1)
+ return 0
+end
+
+fn paint_scope(active)
+ let image_view = load64(ui()+48)
+ let bmp = scope_bitmap()
+ let pixels = bmp+54
+ do native_call(load64(ui()+96),pixels,scope_backplate(),580608)
+ let h = history()
+ let end = load64(h+1024)
+ let index = 0
+ while index < 124
+  let pair = load64(h+((end+4+index)&127)*8)
+  let x = 7+index*6
+  let left = 0x40998f
+  let right = 0x7669b5
+  if active
+   set left = 0x6be1c9
+   set right = 0xb8a0ff
+  end
+  do stroke_peak(pixels,x,144,peak_height(pair&4294967295),left)
+  do stroke_peak(pixels,x,48,peak_height(pair>>32),right)
+  set index = index+1
+ end
+ let bytes = send2(class_named("NSData"),"dataWithBytes:length:",bmp,580662)
+ let image = send1(send0(class_named("NSImage"),"alloc"),"initWithData:",bytes)
+ do send1(image_view,"setImage:",image)
+ do send0(image,"release")
+ return 0
+end
+
+fn clock_text(frames, rate)
+ let seconds = 0
+ if rate != 0
+  set seconds = frames//rate
+ end
+ if seconds >= 360000
+  set seconds = 359999
+ end
+ let digits = buffer("clock_string",9)
+ let hours = seconds//3600
+ let minutes = (seconds//60)-(hours*60)
+ let remain = seconds-(seconds//60)*60
+ do store8(digits,48+hours//10)
+ do store8(digits+1,48+hours-(hours//10)*10)
+ do store8(digits+2,58)
+ do store8(digits+3,48+minutes//10)
+ do store8(digits+4,48+minutes-(minutes//10)*10)
+ do store8(digits+5,58)
+ do store8(digits+6,48+remain//10)
+ do store8(digits+7,48+remain-(remain//10)*10)
+ return text(digits)
+end
+
+fn rate_text(rate)
+ if rate == 0
+  return text("CAF · FLOAT32 · STEREO")
+ end
+ let value = send0(number(rate),"stringValue")
+ return send1(text("CAF · FLOAT32 · STEREO · "),"stringByAppendingString:",send1(value,"stringByAppendingString:",text(" Hz")))
+end
+
+fn took_path(name)
+ let manager = send0(class_named("NSFileManager"),"defaultManager")
+ return send1(recordings_directory(manager),"URLByAppendingPathComponent:",name)
+end
+
+fn take_metadata(url)
+ let sidecar = send1(url,"URLByAppendingPathExtension:",text("json"))
+ let bytes = send1(class_named("NSData"),"dataWithContentsOfURL:",sidecar)
+ if bytes == 0
+  return 0
+ end
+ let details = send3(class_named("NSJSONSerialization"),"JSONObjectWithData:options:error:",bytes,0,0)
+ if send1(details,"isKindOfClass:",class_named("NSDictionary"))
+  return details
+ end
+ return 0
+end
+
+fn row_views(index)
+ return buffer("take_rows", 576)+index*48
+end
+
+fn row_name(sender)
+ let files = load64(ui()+104)
+ let index = send0(sender,"tag")
+ if (files != 0) & (index < send0(files,"count"))
+  return send1(files,"objectAtIndex:",index)
+ end
+ return 0
+end
+
+fn refresh_takes()
+ let state = ui()
+ let files = get(recording_list(),"recordings")
+ let kept = send0(files,"retain")
+ do send0(load64(state+104),"release")
+ do store64(state+104,kept)
+ let index = 0
+ let count = send0(files,"count")
+ while index < 12
+  let item = index
+  if index >= 3
+   set item = index-3
+  end
+  let row = row_views(index)
+  let j = 0
+  while j < 48
+   do send1(load64(row+j),"setHidden:",item>=count)
+   set j = j+8
+  end
+  if item < count
+   let name = send1(files,"objectAtIndex:",item)
+   let info = take_metadata(took_path(name))
+   let status = get(info,"state")
+   let rate = send0(get(info,"sample_rate"),"unsignedLongLongValue")
+   let marker_count = send0(get(info,"markers"),"count")
+   do send1(load64(row),"setStringValue:",send0(name,"stringByDeletingPathExtension"))
+   let summary = rate_text(rate)
+   if send1(status,"isKindOfClass:",class_named("NSString"))
+    set summary = send1(send1(status,"stringByAppendingString:",text("   /   ")),"stringByAppendingString:",summary)
+   end
+   if marker_count != 0
+    let marker_suffix=" markers"
+    if marker_count==1
+     set marker_suffix=" marker"
+    end
+    set summary = send1(send1(send1(summary,"stringByAppendingString:",text("  ·  ")),"stringByAppendingString:",send0(number(marker_count),"stringValue")),"stringByAppendingString:",text(marker_suffix))
+   end
+   do send1(load64(row+8),"setStringValue:",summary)
+   do send1(load64(row+40),"setEnabled:",marker_count!=0)
+  end
+  set index = index+1
+ end
+ do send1(load64(state+112),"setHidden:",count!=0)
+ do send1(load64(shell_state()+64),"setHidden:",count!=0)
+ return 0
+end
+
+fn paint_state()
+ let u = ui()
+ let p = studio_session()
+ let capture = capture_state()
+ let mode = load64(p)
+ let active = mode==1
+ if load64(u+120) != mode
+  if active
+   do title_style(load64(u+56),"■  Stop and Save",0x160f14,14,0x3fe0000000000000)
+   do set_label(load64(u+32),"●  RECORDING")
+   do send1(load64(u+32),"setTextColor:",color(0xff8071))
+  else
+   do title_style(load64(u+56),"●  Start Recording",0x160f14,14,0x3fe0000000000000)
+   do set_label(load64(u+32),"○  READY")
+   do send1(load64(u+32),"setTextColor:",color(0x8bdcce))
+  end
+  do store64(u+120,mode)
+  do send1(load64(u+56),"setEnabled:",mode!=2)
+  do send1(load64(u+64),"setEnabled:",active)
+  let menu_caption="Start Recording"
+  if active
+   set menu_caption="Stop and Save"
+  end
+  do send1(load64(u+176),"setTitle:",text(menu_caption))
+  do send1(load64(u+176),"setEnabled:",mode!=2)
+  do send1(load64(u+184),"setEnabled:",active)
+ end
+ let frames = atomic_load64(capture+32)
+ let rate = load64(capture+56)
+ let second = 0
+ if rate != 0
+  set second = frames//rate
+ end
+ if load64(u+128) != second
+  do send1(load64(u+24),"setStringValue:",clock_text(frames,rate))
+  do store64(u+128,second)
+ end
+ if load64(u+136) != rate
+  do send1(load64(u+40),"setStringValue:",rate_text(rate))
+  do store64(u+136,rate)
+ end
+ let note = load64(p+40)
+ if note != 0
+  do send1(load64(u+72),"setStringValue:",note)
+ end
+ return 0
+end
+
+fn studio_tick(context)
+ let pool = send0(class_named("NSAutoreleasePool"),"new")
+ do local_tick()
+ if load64(studio_session()) == 1
+  do sample_history()
+  if load64(shell_state()+56)==0
+   do paint_scope(1)
+  end
+ end
+ do paint_state()
+ do send0(pool,"drain")
+ return 0
+end
+
+fn on_record(self, action, sender)
+ if load64(studio_session()) == 1
+  do session_stop()
+  do paint_scope(0)
+ else
+  do session_start()
+ end
+ do paint_state()
+ return 0
+end
+
+fn on_mark(self, action, sender)
+ do session_mark()
+ do paint_state()
+ return 0
+end
+
+fn start_playback(name, from_marker)
+ let session = studio_session()
+ if (name == 0) | (load64(session) == 1)
+  if load64(session) == 1
+   do session_note("Stop the recording before playing a take")
+  end
+  return 0
+ end
+ let url = took_path(name)
+ let player = send2(send0(class_named("AVAudioPlayer"),"alloc"),"initWithContentsOfURL:error:",url,0)
+ if player == 0
+  do session_note("This take could not be played")
+  return 0
+ end
+ do send0(load64(session+32),"stop")
+ do send0(load64(session+32),"release")
+ do store64(session+32,player)
+ if from_marker
+  let metadata = take_metadata(url)
+  let first = send0(get(metadata,"markers"),"firstObject")
+  let rate = send0(get(metadata,"sample_rate"),"unsignedLongLongValue")
+  if (first!=0) & (rate!=0)
+   let position = (send0(first,"unsignedLongLongValue")<<16)//rate
+   let seconds = 0
+   if position != 0
+    set seconds = float_bits(position)-(16<<52)
+   end
+   do native_fp4(load64(objc_api()),seconds,0,0,0,player,selector("setCurrentTime:"))
+  end
+ end
+ if send0(player,"play")
+  do session_note("Playing saved take")
+ else
+  do session_note("Playback unavailable")
+ end
+ return 0
+end
+
+fn on_play(self, action, sender)
+ return start_playback(row_name(sender),0)
+end
+
+fn on_jump(self, action, sender)
+ return start_playback(row_name(sender),1)
+end
+
+fn on_reveal(self, action, sender)
+ let name = row_name(sender)
+ if name != 0
+  let items = send1(class_named("NSArray"),"arrayWithObject:",took_path(name))
+  do send1(send0(class_named("NSWorkspace"),"sharedWorkspace"),"activateFileViewerSelectingURLs:",items)
+ end
+ return 0
+end
+
+fn on_rename(self, action, sender)
+ let name = row_name(sender)
+ if name == 0
+  return 0
+ end
+ let alert = send0(class_named("NSAlert"),"new")
+ do send1(alert,"setMessageText:",text("Rename take"))
+ let field = send0(class_named("NSTextField"),"new")
+ do frame(field,0,0,360,26)
+ do send1(field,"setStringValue:",send0(name,"stringByDeletingPathExtension"))
+ do send1(alert,"setAccessoryView:",field)
+ do send1(alert,"addButtonWithTitle:",text("Rename"))
+ do send1(alert,"addButtonWithTitle:",text("Cancel"))
+ let answer = send0(alert,"runModal")
+ if answer == 1000
+  let trimmed = send1(send0(field,"stringValue"),"stringByTrimmingCharactersInSet:",send0(class_named("NSCharacterSet"),"whitespaceAndNewlineCharacterSet"))
+  let filename = send1(trimmed,"stringByAppendingPathExtension:",text("caf"))
+  let valid = (send0(trimmed,"length")>0) & (send0(trimmed,"length")<=120) & (send1(trimmed,"hasPrefix:",text("."))==0)
+  if all(valid,send1(trimmed,"containsString:",text("/"))==0)
+   if send1(name,"isEqualToString:",filename)==0
+    do rename_take(name,filename)
+   end
+  else
+   do session_note("Use a name without slashes or a leading period")
+  end
+ end
+ do send0(field,"release")
+ do send0(alert,"release")
+ do refresh_takes()
+ do paint_state()
+ return 0
+end
+
+fn rename_take(old_name,new_name)
+ let manager = send0(class_named("NSFileManager"),"defaultManager")
+ let prior = took_path(old_name)
+ let next = took_path(new_name)
+ let side_before = send1(prior,"URLByAppendingPathExtension:",text("json"))
+ let side_after = send1(next,"URLByAppendingPathExtension:",text("json"))
+ let has_sidecar = send1(manager,"fileExistsAtPath:",send0(side_before,"path"))
+ if has_sidecar
+  if send3(manager,"moveItemAtURL:toURL:error:",side_before,side_after,0)==0
+   do session_note("Rename blocked · the destination may already exist")
+   return 1
+  end
+ end
+ if send3(manager,"moveItemAtURL:toURL:error:",prior,next,0)==0
+  if has_sidecar
+   do send3(manager,"moveItemAtURL:toURL:error:",side_after,side_before,0)
+  end
+  do session_note("Rename blocked · the destination may already exist")
+  return 1
+ end
+ do session_note("Take renamed")
+ return 0
+end
+
+fn window_closed(self, action, note)
+ if load64(studio_session()) == 1
+  do session_stop()
+ end
+ do send1(load64(ui()),"terminate:",0)
+ return 0
+end
+
+fn application_quit(self, action, note)
+ do stop_local_api()
+ if load64(studio_session()) == 1
+  do session_stop()
+ end
+ return 0
+end
+
+fn add_action(runtime, cls, name, handler)
+ return native_call(symbol(runtime,"class_addMethod"),cls,selector(name),handler,"v@:@")
+end
+
+fn on_local(self,action,sender)
+ if load64(local_state())!=0
+  do stop_local_api()
+  do session_note("Local controls disabled")
+ else
+  if start_local_api()
+   do session_note("Local controls enabled")
+  else
+   do session_note("Local controls unavailable")
+  end
+ end
+ do sync_local_menu()
+ do paint_state()
+ return 0
+end
+
+fn on_show(self,action,sender)
+ do send0(load64(ui()),"activate")
+ do send1(load64(ui()+16),"makeKeyAndOrderFront:",0)
+ return 0
+end
+
+fn menu_item(menu,caption,method,key)
+ let item=send3(send0(class_named("NSMenuItem"),"alloc"),"initWithTitle:action:keyEquivalent:",text(caption),selector(method),text(key))
+ do send1(item,"setTarget:",load64(ui()+8))
+ do send1(menu,"addItem:",item)
+ do send0(item,"release")
+ return item
+end
+
+fn sync_local_menu()
+ let enabled=load64(local_state())!=0
+ do send1(load64(shell_state()+48),"setState:",enabled)
+ do send1(load64(ui()+152),"setState:",enabled)
+ do send1(load64(ui()+160),"setState:",enabled)
+ return 0
+end
+
+fn install_menus()
+ let u=ui()
+ let main=send0(class_named("NSMenu"),"new")
+ let top=send0(class_named("NSMenuItem"),"new")
+ let appmenu=send1(send0(class_named("NSMenu"),"alloc"),"initWithTitle:",text("Aftertone"))
+ do send1(main,"addItem:",top)
+ do send1(top,"setSubmenu:",appmenu)
+ do menu_item(appmenu,"Settings…","onSettings:",",")
+ do store64(u+152,menu_item(appmenu,"Enable Local Control","onLocal:",""))
+ do send1(appmenu,"addItem:",send0(class_named("NSMenuItem"),"separatorItem"))
+ let quit=menu_item(appmenu,"Quit Aftertone","terminate:","q")
+ do send1(quit,"setTarget:",load64(u))
+ do send1(load64(u),"setMainMenu:",main)
+ do send0(appmenu,"release")
+ do send0(top,"release")
+ do send0(main,"release")
+
+ let system=send0(class_named("NSStatusBar"),"systemStatusBar")
+ let item=native_fp4(load64(objc_api()),0xbff0000000000000,0,0,0,system,selector("statusItemWithLength:"))
+ do store64(u+168,send0(item,"retain"))
+ do send1(send0(item,"button"),"setTitle:",text("◉"))
+ let mini=send0(class_named("NSMenu"),"new")
+ do menu_item(mini,"Show Aftertone","onShow:","")
+ do store64(u+176,menu_item(mini,"Start Recording","onRecord:",""))
+ do store64(u+184,menu_item(mini,"Add Marker","onMark:",""))
+ do store64(u+160,menu_item(mini,"Enable Local Control","onLocal:",""))
+ do send1(item,"setMenu:",mini)
+ do send0(mini,"release")
+ return 0
+end
+
+fn studio_controller(runtime)
+ let cls = native_call(symbol(runtime,"objc_allocateClassPair"),class_named("NSObject"),"AftertoneStudioController",0)
+ if cls == 0
+  return 0
+ end
+ do add_action(runtime,cls,"onNavigate:",native_address(on_navigate))
+ do add_action(runtime,cls,"onSettings:",native_address(on_settings))
+ do add_action(runtime,cls,"onFolder:",native_address(on_folder))
+ do add_action(runtime,cls,"onScope:",native_address(on_scope))
+ do native_call(symbol(runtime,"class_addMethod"),cls,selector("toolbarAllowedItemIdentifiers:"),native_address(toolbar_ids),"@@:@")
+ do native_call(symbol(runtime,"class_addMethod"),cls,selector("toolbarDefaultItemIdentifiers:"),native_address(toolbar_ids),"@@:@")
+ do native_call(symbol(runtime,"class_addMethod"),cls,selector("toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:"),native_address(toolbar_item),"@@:@@B")
+ do add_action(runtime,cls,"onRecord:",native_address(on_record))
+ do add_action(runtime,cls,"onLocal:",native_address(on_local))
+ do add_action(runtime,cls,"onShow:",native_address(on_show))
+ do add_action(runtime,cls,"onMark:",native_address(on_mark))
+ do add_action(runtime,cls,"onPlay:",native_address(on_play))
+ do add_action(runtime,cls,"onJump:",native_address(on_jump))
+ do add_action(runtime,cls,"onRename:",native_address(on_rename))
+ do add_action(runtime,cls,"onReveal:",native_address(on_reveal))
+ do add_action(runtime,cls,"windowWillClose:",native_address(window_closed))
+ do add_action(runtime,cls,"applicationWillTerminate:",native_address(application_quit))
+ do native_call(symbol(runtime,"objc_registerClassPair"),cls)
+ return send0(cls,"new")
+end
+
+fn studio_rows(root,first,total,top)
+ let index = 0
+ while index < total
+  let y = top-index*41
+  let row = row_views(first+index)
+  do store64(row,label(root,"",48,y+19,475,20,14,0xf0f2f8))
+  do store64(row+8,label(root,"",48,y+1,485,17,10,0x99a6bd))
+  let play = button(root,"Play","onPlay:",548,y+8,61,29,0x2a3348)
+  let rename = button(root,"Rename","onRename:",616,y+8,76,29,0x2a3348)
+  let reveal = button(root,"Finder","onReveal:",699,y+8,69,29,0x2a3348)
+  let jump = button(root,"Marker","onJump:",775,y+8,78,29,0x2a3348)
+  do send1(play,"setTag:",index)
+  do send1(rename,"setTag:",index)
+  do send1(reveal,"setTag:",index)
+  do send1(jump,"setTag:",index)
+  do store64(row+16,play)
+  do store64(row+24,rename)
+  do store64(row+32,reveal)
+  do store64(row+40,jump)
+  set index = index+1
+ end
+ return 0
+end
+
+# Pane views, navigation controls, local checkbox, scope preference, library empty state.
+fn shell_state()
+ return buffer("shell_objects",72)
+end
+
+fn show_pane(index)
+ let state=shell_state()
+ let i=0
+ while i<3
+  do send1(load64(state+i*8),"setHidden:",i!=index)
+  do send1(load64(state+24+i*8),"setState:",i==index)
+  set i=i+1
+ end
+ let caption="Recorder"
+ if index==1
+  set caption="Recordings"
+  do refresh_takes()
+ end
+ if index==2
+  set caption="Settings"
+ end
+ do send1(load64(ui()+16),"setSubtitle:",text(caption))
+ return 0
+end
+
+fn on_navigate(self,action,sender)
+ return show_pane(send0(sender,"tag"))
+end
+
+fn on_settings(self,action,sender)
+ do on_show(self,action,sender)
+ return show_pane(2)
+end
+
+fn on_folder(self,action,sender)
+ let manager=send0(class_named("NSFileManager"),"defaultManager")
+ let url=recordings_directory(manager)
+ if send0(send0(url,"path"),"length")!=0
+  do send4(manager,"createDirectoryAtURL:withIntermediateDirectories:attributes:error:",url,1,0,0)
+  do send1(send0(class_named("NSWorkspace"),"sharedWorkspace"),"openURL:",url)
+ end
+ return 0
+end
+
+fn on_scope(self,action,sender)
+ let paused=send0(sender,"state")==0
+ do store64(shell_state()+56,paused)
+ let defaults=send0(class_named("NSUserDefaults"),"standardUserDefaults")
+ do send2(defaults,"setBool:forKey:",paused,text("PauseScope"))
+ if paused
+  do paint_scope(0)
+ end
+ return 0
+end
+
+fn toolbar_ids(self,action,toolbar)
+ let ids=send0(class_named("NSMutableArray"),"array")
+ do send1(ids,"addObject:",text("NSToolbarFlexibleSpaceItem"))
+ do send1(ids,"addObject:",text("AftertoneFolder"))
+ do send1(ids,"addObject:",text("AftertoneSettings"))
+ return ids
+end
+
+fn toolbar_item(self,action,toolbar,identifier,inserted)
+ let caption="Recording Folder"
+ let method="onFolder:"
+ let icon="folder"
+ if send1(identifier,"isEqualToString:",text("AftertoneSettings"))
+  set caption="Settings"
+  set method="onSettings:"
+  set icon="gearshape"
+ end
+ let item=send1(send0(class_named("NSToolbarItem"),"alloc"),"initWithItemIdentifier:",identifier)
+ do send1(item,"setLabel:",text(caption))
+ do send1(item,"setToolTip:",text(caption))
+ do send1(item,"setImage:",send2(class_named("NSImage"),"imageWithSystemSymbolName:accessibilityDescription:",text(icon),text(caption)))
+ do send1(item,"setTarget:",self)
+ do send1(item,"setAction:",selector(method))
+ return send0(item,"autorelease")
+end
+
+fn nav_button(side,index,caption,icon,y)
+ let btn=send3(class_named("NSButton"),"buttonWithTitle:target:action:",text(caption),load64(ui()+8),selector("onNavigate:"))
+ do send1(btn,"setButtonType:",2)
+ do send1(btn,"setBezelStyle:",11)
+ do send1(btn,"setAlignment:",0)
+ do send1(btn,"setImage:",send2(class_named("NSImage"),"imageWithSystemSymbolName:accessibilityDescription:",text(icon),0))
+ do send1(btn,"setImagePosition:",2)
+ do send1(btn,"setTag:",index)
+ do send1(btn,"setAutoresizingMask:",8)
+ do attach(side,btn,12,y,164,34)
+ return store64(shell_state()+24+index*8,btn)
+end
+
+fn settings_checkbox(parent,caption,action,y)
+ let btn=send3(class_named("NSButton"),"checkboxWithTitle:target:action:",text(caption),load64(ui()+8),selector(action))
+ return attach(parent,btn,49,y,650,28)
+end
+
+fn make_shell(content)
+ let state=shell_state()
+ let side=send0(class_named("NSVisualEffectView"),"new")
+ do send1(side,"setMaterial:",7)
+ do attach(content,side,0,0,188,638)
+ do send1(side,"setAutoresizingMask:",16)
+ let heading=send1(class_named("NSTextField"),"labelWithString:",text("Aftertone"))
+ do attach(side,heading,21,579,150,27)
+ do send1(heading,"setFont:",font(17,0x3fe0000000000000,0))
+ do send1(heading,"setAutoresizingMask:",8)
+ do nav_button(side,0,"Recorder","waveform",530)
+ do nav_button(side,1,"Recordings","rectangle.stack",490)
+ do nav_button(side,2,"Settings","gearshape",450)
+ do send0(side,"release")
+ let i=0
+ while i<3
+  let pane=send0(class_named("NSView"),"new")
+  do attach(content,pane,188,0,900,638)
+  do send1(pane,"setAutoresizingMask:",13)
+  do store64(state+i*8,pane)
+  do send1(pane,"setHidden:",i!=0)
+  do send0(pane,"release")
+  set i=i+1
+ end
+ let recorder=load64(state)
+ let library_pane=load64(state+8)
+ let settings=load64(state+16)
+ do background(recorder,0x0d111b,0)
+ do background(library_pane,0x0d111b,0)
+ let dark=send1(class_named("NSAppearance"),"appearanceNamed:",text("NSAppearanceNameDarkAqua"))
+ do send1(recorder,"setAppearance:",dark)
+ do send1(library_pane,"setAppearance:",dark)
+ do label(library_pane,"Recordings",32,560,550,53,34,0xf2f4fa)
+ do label(library_pane,"Nine most recent takes",34,532,510,24,14,0x9aa9c4)
+ do panel(library_pane,28,89,844,423,0x171e2d,14)
+ do studio_rows(library_pane,3,9,458)
+ do store64(state+64,label(library_pane,"Saved takes will appear here.",48,441,520,32,15,0xa6b4cb))
+ let title=send1(class_named("NSTextField"),"labelWithString:",text("Settings"))
+ do attach(settings,title,46,551,620,50)
+ do send1(title,"setFont:",font(32,0x3fe0000000000000,0))
+ let local=settings_checkbox(settings,"Enable local recording control","onLocal:",483)
+ do store64(state+48,local)
+ let detail=send1(class_named("NSTextField"),"labelWithString:",text("Allow CLI and MCP clients on this Mac to control this recording session."))
+ do attach(settings,detail,70,451,755,24)
+ let scope=settings_checkbox(settings,"Show live stereo waveform","onScope:",384)
+ let defaults=send0(class_named("NSUserDefaults"),"standardUserDefaults")
+ let paused=send1(defaults,"boolForKey:",text("PauseScope"))
+ do store64(state+56,paused)
+ do send1(scope,"setState:",paused==0)
+ let format=send1(class_named("NSTextField"),"labelWithString:",text("Capture format    Stereo CAF · 32-bit float · system tap sample rate"))
+ do attach(settings,format,49,302,790,28)
+ let folder=send3(class_named("NSButton"),"buttonWithTitle:target:action:",text("Open Recordings Folder"),load64(ui()+8),selector("onFolder:"))
+ do attach(settings,folder,46,245,204,34)
+ do show_pane(0)
+ return recorder
+end
+
+fn make_window()
+ let u = ui()
+ let window = native_fp4(load64(objc_api()),0,0,float_bits(1088),float_bits(638),send0(class_named("NSWindow"),"alloc"),selector("initWithContentRect:styleMask:backing:defer:"),15,2,0)
+ if window == 0
+  return 0
+ end
+ do store64(u+16,window)
+ do send1(window,"setTitle:",text("Aftertone"))
+ do native_fp4(load64(objc_api()),float_bits(1088),float_bits(638),0,0,window,selector("setContentMinSize:"))
+ do send1(window,"setDelegate:",load64(u+8))
+ let content = send0(window,"contentView")
+ let root = make_shell(content)
+ let toolbar=send1(send0(class_named("NSToolbar"),"alloc"),"initWithIdentifier:",text("AftertoneToolbar"))
+ do send1(toolbar,"setDelegate:",load64(u+8))
+ do send1(toolbar,"setDisplayMode:",2)
+ do send1(window,"setToolbar:",toolbar)
+ do send0(toolbar,"release")
+ do label(root,"Recorder",30,587,310,44,34,0xf2f4fa)
+ do label(root,"System audio",32,561,345,21,13,0x9aa9c4)
+ do store64(u+32,label(root,"○  READY",701,604,166,26,15,0x8bdcce))
+ do store64(u+40,label(root,"CAF · FLOAT32 · STEREO",607,570,270,20,12,0xa7b5cd))
+
+ do panel(root,28,270,844,279,0x171e2d,14)
+ do label(root,"LIVE STEREO",47,514,249,18,11,0x9aa9c4)
+ let timer = label(root,"00:00:00",595,500,257,43,35,0xf3f5fd)
+ do send1(timer,"setFont:",font(38,0,1))
+ do send1(timer,"setAlignment:",2)
+ do store64(u+24,timer)
+ do label(root,"L",51,443,21,20,12,0x6be1c9)
+ do label(root,"R",51,347,21,20,12,0xb8a0ff)
+ let image = send0(class_named("NSImageView"),"new")
+ do attach(root,image,82,292,756,192)
+ do send1(image,"setImageScaling:",1)
+ do store64(u+48,image)
+ do send0(image,"release")
+
+ let record_button = button(root,"●  Start Recording","onRecord:",28,217,201,40,0xff8071)
+ do send1(record_button,"setKeyEquivalent:",text("r"))
+ do store64(u+56,record_button)
+ let mark_button = button(root,"+  Mark","onMark:",242,217,109,40,0x273249)
+ do send1(mark_button,"setKeyEquivalent:",text("m"))
+ do store64(u+64,mark_button)
+ do store64(u+72,label(root,"",374,224,480,24,13,0xa6b4cb))
+
+ do panel(root,28,40,844,161,0x161d2a,14)
+ do label(root,"Recent takes",48,174,260,22,13,0xe1e8f6)
+ do store64(u+112,label(root,"Your first recording will appear here.",48,109,600,24,14,0x9caac2))
+ do studio_rows(root,0,3,132)
+ do send0(window,"center")
+ return window
+end
+
+fn studio_run(control)
+ let u = ui()
+ let system = library("/usr/lib/libSystem.B.dylib")
+ let runtime = library("/usr/lib/libobjc.A.dylib")
+ let playback = library("/System/Library/Frameworks/AVFAudio.framework/AVFAudio")
+ if (system==0) | (runtime==0) | (playback==0)
+  return 22
+ end
+ let controller = studio_controller(runtime)
+ if controller == 0
+  return 23
+ end
+ do store64(u+8,controller)
+ let app = send0(class_named("NSApplication"),"sharedApplication")
+ do store64(u,app)
+ do send1(app,"setDelegate:",controller)
+ do send1(app,"setActivationPolicy:",0)
+ do store64(u+96,symbol(system,"memcpy"))
+ let create = symbol(system,"dispatch_source_create")
+ let timer_type = symbol(system,"_dispatch_source_type_timer")
+ let queue = symbol(system,"_dispatch_main_q")
+ if (load64(u+96)==0) | (create==0) | (timer_type==0) | (queue==0)
+  return 24
+ end
+ let timer = native_call(create,timer_type,0,0,queue)
+ if timer == 0
+  return 25
+ end
+ let window = make_window()
+ if window == 0
+  return 26
+ end
+ do install_menus()
+ do build_wave_backplate()
+ do reset_history()
+ do paint_scope(0)
+ do session_note("Records the audio playing on this Mac")
+ do store64(u+120,18446744073709551615)
+ do store64(u+128,18446744073709551615)
+ do store64(u+136,18446744073709551615)
+ do paint_state()
+ do refresh_takes()
+ if control
+  if start_local_api()==0
+   do session_note("Local controls unavailable · window controls still work")
+  else
+   do session_note("Local controls enabled")
+  end
+  do paint_state()
+ end
+ do sync_local_menu()
+ do native_call(symbol(system,"dispatch_source_set_event_handler_f"),timer,native_address(studio_tick))
+ do native_call(symbol(system,"dispatch_source_set_timer"),timer,0,33000000,5000000)
+ do native_call(symbol(system,"dispatch_resume"),timer)
+ do send1(window,"makeKeyAndOrderFront:",0)
+ do send0(app,"activate")
+ do send0(app,"run")
+ return 0
+end

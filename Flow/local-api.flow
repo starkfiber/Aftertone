@@ -1,0 +1,315 @@
+# One local client request at a time. Single-byte operation followed by JSON response.
+# state: listener+1, lock+1, peer+1, age, retained outgoing NSData, bytes sent.
+fn local_state()
+ return buffer("local_state",48)
+end
+
+fn local_lib()
+ let cache = buffer("local_library",8)
+ if load64(cache)==0
+  do store64(cache,library("/usr/lib/libSystem.B.dylib"))
+ end
+ return load64(cache)
+end
+
+fn socket_api(name)
+ return symbol(local_lib(),name)
+end
+
+fn socket_name()
+ let foundation = library("/System/Library/Frameworks/Foundation.framework/Foundation")
+ let temporary = native_call(symbol(foundation,"NSTemporaryDirectory"))
+ return send1(temporary,"stringByAppendingPathComponent:",text("aftertone-v1.sock"))
+end
+
+fn endpoint()
+ let address = buffer("aftertone_sockaddr",106)
+ let name = socket_name()
+ let path = send0(name,"fileSystemRepresentation")
+ let size = send1(name,"lengthOfBytesUsingEncoding:",4)
+ if (path==0) | (size==0) | (size>=104)
+  return 0
+ end
+ do fill_zero(address,106)
+ do store8(address,size+3)
+ do store8(address+1,1)
+ do native_call(socket_api("memcpy"),address+2,path,size)
+ return address
+end
+
+fn ignore_sigpipe(fd)
+ let opt = buffer("socket_opt",4)
+ do store32(opt,1)
+ return native_call(socket_api("setsockopt"),fd,65535,0x1022,opt,4)&4294967295
+end
+
+fn verify_peer(fd)
+ let credentials = buffer("peer_cred",8)
+ if (native_call(socket_api("getpeereid"),fd,credentials,credentials+4)&4294967295)!=0
+  return 0
+ end
+ return load32(credentials)==(native_call(socket_api("geteuid"))&4294967295)
+end
+
+fn start_local_api()
+ let address = endpoint()
+ if address==0
+  return 0
+ end
+ let path = address+2
+ let lockpath = send1(socket_name(),"stringByAppendingString:",text(".lock"))
+ let lock = open(send0(lockpath,"fileSystemRepresentation"),0x302,384)
+ if (lock>>63)!=0
+  return 0
+ end
+ if (native_call(socket_api("flock"),lock,6)&4294967295)!=0
+  do close(lock)
+  return 0
+ end
+ let listener = native_call(socket_api("socket"),1,1,0)&4294967295
+ if listener==4294967295
+  do close(lock)
+  return 0
+ end
+ do native_call(socket_api("unlink"),path)
+ if (native_call(socket_api("bind"),listener,address,load8(address))&4294967295)!=0
+  do close(listener)
+  do close(lock)
+  return 0
+ end
+ let permission = native_call(socket_api("chmod"),path,384)&4294967295
+ if (permission!=0) | (syscall6(92,listener,4,4,0,0,0)!=0) | ((native_call(socket_api("listen"),listener,4)&4294967295)!=0)
+  do close(listener)
+  do native_call(socket_api("unlink"),path)
+  do close(lock)
+  return 0
+ end
+ let transport = local_state()
+ do store64(transport,listener+1)
+ do store64(transport+8,lock+1)
+ return 1
+end
+
+fn release_peer(transport)
+ if load64(transport+16)!=0
+  do close(load64(transport+16)-1)
+  do store64(transport+16,0)
+ end
+ do send0(load64(transport+32),"release")
+ do store64(transport+24,0)
+ do store64(transport+32,0)
+ do store64(transport+40,0)
+ return 0
+end
+
+fn stop_local_api()
+ let transport=local_state()
+ if load64(transport)==0
+  return 0
+ end
+ do release_peer(transport)
+ do close(load64(transport)-1)
+ let address=endpoint()
+ if address!=0
+  do native_call(socket_api("unlink"),address+2)
+ end
+ do close(load64(transport+8)-1)
+ do store64(transport,0)
+ return 0
+end
+
+fn control_status()
+ let state = studio_session()
+ let capture = capture_state()
+ let result = dictionary()
+ let mode = load64(state)
+ let word = "idle"
+ if mode == 1
+  set word = "recording"
+ end
+ if mode == 2
+  set word = "error"
+ end
+ do put(result,"state",text(word))
+ do put(result,"frames",number(atomic_load64(capture+32)))
+ do put(result,"sample_rate",number(load64(capture+56)))
+ let markers=load64(state+24)
+ do put(result,"markers",number(send0(markers,"count")))
+ let last_mark=send0(markers,"lastObject")
+ if last_mark!=0
+  do put(result,"last_marker_frame",last_mark)
+ end
+ let last_take=load64(state+48)
+ if last_take!=0
+  do put(result,"last_saved_take",send0(last_take,"path"))
+ end
+ let note = load64(state+40)
+ if note != 0
+  do put(result,"message",note)
+ end
+ return result
+end
+
+fn dispatch_control(op)
+ let state=studio_session()
+ if op==5
+  return recording_list()
+ end
+ if op==1
+  return control_status()
+ end
+ if op==2
+  if load64(state)!=0
+   return failure("Recorder is busy")
+  end
+  if session_start()!=0
+   return failure("System-audio capture could not start")
+  end
+  return control_status()
+ end
+ if (op==3)|(op==4)
+  if load64(state)!=1
+   return failure("No active recording")
+  end
+  if op==3
+   if session_mark()!=0
+    return failure("Marker could not be added")
+   end
+  else
+   if session_stop()!=0
+    return failure("Recording could not be finalized")
+   end
+   do paint_scope(0)
+  end
+  return control_status()
+ end
+ return failure("Unknown operation")
+end
+
+fn local_tick()
+ let transport=local_state()
+ let active=load64(transport)
+ if active==0
+  return 0
+ end
+ let peer=load64(transport+16)
+ if peer==0
+  let accepted=native_call(socket_api("accept"),active-1,0,0)&4294967295
+  if accepted==4294967295
+   return 0
+  end
+  if any(verify_peer(accepted)==0,ignore_sigpipe(accepted)!=0)
+   do close(accepted)
+   return 0
+  end
+  set peer=accepted+1
+  do store64(transport+16,peer)
+ end
+ let age=load64(transport+24)+1
+ do store64(transport+24,age)
+ if age>90
+  return release_peer(transport)
+ end
+ let outgoing=load64(transport+32)
+ if outgoing==0
+  let byte=buffer("command_byte",1)
+  let got=native_call(socket_api("recv"),peer-1,byte,1,128)
+  if got==0
+   return release_peer(transport)
+  end
+  if got!=1
+   return 0
+  end
+  set outgoing=send0(json_data(dispatch_control(load8(byte))),"retain")
+  if outgoing==0
+   return release_peer(transport)
+  end
+  do store64(transport+32,outgoing)
+ end
+ let offset=load64(transport+40)
+ let count=send0(outgoing,"length")
+ let sent=native_call(socket_api("send"),peer-1,send0(outgoing,"bytes")+offset,count-offset,128)
+ if (sent>>63)==0
+  set offset=offset+sent
+  if offset==count
+   return release_peer(transport)
+  end
+  do store64(transport+40,offset)
+ end
+ return 0
+end
+
+fn control_code(command)
+ if send1(command,"isEqualToString:",text("status"))
+  return 1
+ end
+ if send1(command,"isEqualToString:",text("start"))
+  return 2
+ end
+ if send1(command,"isEqualToString:",text("mark"))
+  return 3
+ end
+ if send1(command,"isEqualToString:",text("stop"))
+  return 4
+ end
+ return 0
+end
+
+fn call_local(op)
+ let address=endpoint()
+ if address==0
+  return failure("Local socket path unavailable")
+ end
+ let fd=native_call(socket_api("socket"),1,1,0)&4294967295
+ if fd==4294967295
+  return failure("Could not open the local socket")
+ end
+ if (native_call(socket_api("connect"),fd,address,load8(address))&4294967295)!=0
+  do close(fd)
+  return failure("Open Aftertone with --control to enable local recording commands")
+ end
+ if any(verify_peer(fd)==0,ignore_sigpipe(fd)!=0)
+  do close(fd)
+  return failure("Local socket peer could not be verified")
+ end
+ let byte=buffer("client_command",1)
+ do store8(byte,op)
+ if write(fd,byte,1)!=1
+  do close(fd)
+  return failure("Could not send the operation")
+ end
+ let output=buffer("client_response",262144)
+ let total=0
+ let result=0
+ let wait=buffer("client_poll",8)
+ do store32(wait,fd)
+ do store32(wait+4,1)
+ while total<262144
+  if (native_call(socket_api("poll"),wait,1,10000)&4294967295)!=1
+   do close(fd)
+   return failure("The recorder did not answer in time")
+  end
+  let bytes=read(fd,output+total,262144-total)
+  if bytes==0
+   set result=json_parse(output,total)
+   if send1(result,"isKindOfClass:",class_named("NSDictionary"))==0
+    set result=0
+   end
+   do close(fd)
+   if result==0
+    return failure("The recorder sent an invalid response")
+   end
+   return result
+  end
+  if (bytes>>63)!=0
+   if bytes!=18446744073709551612
+    do close(fd)
+    return failure("The recorder connection closed")
+   end
+  else
+   set total=total+bytes
+  end
+ end
+ do close(fd)
+ return failure("The recorder response exceeded the limit")
+end

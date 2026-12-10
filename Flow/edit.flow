@@ -1,0 +1,233 @@
+# Offline exports use a fixed-size deinterleaved Float32 buffer per input.
+fn edit_arg(argv,index)
+ return text(load64(argv+index*8))
+end
+
+fn edit_url(name)
+ return send1(class_named("NSURL"),"fileURLWithPath:",name)
+end
+
+fn edit_problem(message)
+ do json_write(failure(message))
+ return 1
+end
+
+fn edit_frame(string)
+ let count=send0(string,"length")
+ if (count==0)|(count>18)
+  return 18446744073709551615
+ end
+ let i=0
+ let result=0
+ while i<count
+  let digit=send1(string,"characterAtIndex:",i)
+  if (digit<48)|(digit>57)
+   return 18446744073709551615
+  end
+  set result=result*10+digit-48
+  set i=i+1
+ end
+ return result
+end
+
+fn edit_input(name)
+ let file=send4(send0(class_named("AVAudioFile"),"alloc"),"initForReading:commonFormat:interleaved:error:",edit_url(name),1,0,0)
+ return send0(file,"autorelease")
+end
+
+fn edit_buffer(file)
+ let format=send0(file,"processingFormat")
+ let block=send2(send0(class_named("AVAudioPCMBuffer"),"alloc"),"initWithPCMFormat:frameCapacity:",format,8192)
+ return send0(block,"autorelease")
+end
+
+fn edit_read(file,block,count)
+ if send3(file,"readIntoBuffer:frameCount:error:",block,count,0)==0
+  return 0
+ end
+ return send0(block,"frameLength")==count
+end
+
+fn edit_dsp()
+ return buffer("edit_dsp",56)
+end
+
+# Mode 0 copies, 1 measures peak, 2 normalizes and 3 mixes at equal gain.
+fn edit_range(file,other,out,start,length,mode)
+ let block=edit_buffer(file)
+ let second=0
+ if mode==3
+  set second=edit_buffer(other)
+  if second==0
+   return 0
+  end
+ end
+ if block==0
+  return 0
+ end
+ do send1(file,"setFramePosition:",start)
+ let channels=send0(send0(file,"processingFormat"),"channelCount")
+ let dsp=edit_dsp()
+ let left=length
+ while left>0
+  let amount=8192
+  if left<amount
+   set amount=left
+  end
+  if edit_read(file,block,amount)==0
+   return 0
+  end
+  let overlap=0
+  if mode==3
+   set overlap=send0(other,"length")-send0(other,"framePosition")
+   if overlap>amount
+    set overlap=amount
+   end
+   if all(overlap!=0,edit_read(other,second,overlap)==0)
+    return 0
+   end
+  end
+  let ch=0
+  while all(mode!=0,ch<channels)
+   let data=load64(send0(block,"floatChannelData")+8*ch)
+   if mode==1
+    do native_call(load64(dsp),data,1,dsp+32,amount)
+    if load32(dsp+32)>load32(dsp+36)
+     do store32(dsp+36,load32(dsp+32))
+    end
+   end
+   if all(mode==2,load32(dsp+36)!=0)
+    do native_call(load64(dsp+8),data,1,dsp+36,data,1,amount)
+    do native_call(load64(dsp+16),data,1,dsp+40,data,1,amount)
+   end
+   if mode==3
+    if overlap!=0
+     let aux=load64(send0(second,"floatChannelData")+8*ch)
+     do native_call(load64(dsp+24),data,1,aux,1,data,1,overlap)
+    end
+    do native_call(load64(dsp+16),data,1,dsp+44,data,1,amount)
+   end
+   set ch=ch+1
+  end
+  if all(mode!=1,send2(out,"writeFromBuffer:error:",block,0)==0)
+   return 0
+  end
+  set left=left-amount
+ end
+ return 1
+end
+
+fn edit_writer(url,file)
+ let settings=send0(send0(send0(file,"processingFormat"),"settings"),"mutableCopy")
+ do send1(settings,"removeObjectForKey:",text("AVLinearPCMIsNonInterleaved"))
+ do send0(settings,"autorelease")
+ return send3(send0(class_named("AVAudioFile"),"alloc"),"initForWriting:settings:error:",url,settings,0)
+end
+
+fn export_edit(op,argc,argv)
+ let n=5
+ if op==1
+  set n=6
+ end
+ if op==4
+  set n=4
+ end
+ if argc!=n
+  return edit_problem("Use trim INPUT START_FRAME END_FRAME OUTPUT.caf, split INPUT FRAME OUTPUT_DIRECTORY, join A B OUTPUT.caf, mix A B OUTPUT.caf, or normalize INPUT OUTPUT.caf")
+ end
+ if library("/System/Library/Frameworks/AVFAudio.framework/AVFAudio")==0
+  return edit_problem("Audio framework unavailable")
+ end
+ let file=edit_input(edit_arg(argv,2))
+ let length=send0(file,"length")
+ if any(file==0,length==0)
+  return edit_problem("Input audio is unreadable or empty")
+ end
+ let start=0
+ let endframe=length
+ let other=0
+ if (op==1)|(op==5)
+  set start=edit_frame(edit_arg(argv,3))
+  if op==1
+   set endframe=edit_frame(edit_arg(argv,4))
+  end
+  if (start>=endframe)|(endframe>length)|((op==5)&(start==0))
+   return edit_problem("Frame range is outside the input")
+  end
+ end
+ if (op==2)|(op==3)
+  set other=edit_input(edit_arg(argv,3))
+  if any(other==0,send1(send0(file,"processingFormat"),"isEqual:",send0(other,"processingFormat"))==0)
+   return edit_problem("Inputs need matching sample rates and channel layouts")
+  end
+ end
+ let manager=send0(class_named("NSFileManager"),"defaultManager")
+ let dest=edit_url(edit_arg(argv,n-1))
+ if all(op!=5,send1(send0(send0(dest,"pathExtension"),"lowercaseString"),"isEqualToString:",text("caf"))==0)
+  return edit_problem("Output must have a .caf extension")
+ end
+ if send1(manager,"fileExistsAtPath:",send0(dest,"path"))
+  return edit_problem("Output already exists")
+ end
+ let dsp=edit_dsp()
+ if (op==3)|(op==4)
+  let accel=library("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+  do store64(dsp,symbol(accel,"vDSP_maxmgv"))
+  do store64(dsp+8,symbol(accel,"vDSP_vsdiv"))
+  do store64(dsp+16,symbol(accel,"vDSP_vsmul"))
+  do store64(dsp+24,symbol(accel,"vDSP_vadd"))
+  if any(load64(dsp)==0,any(load64(dsp+8)==0,any(load64(dsp+16)==0,load64(dsp+24)==0)))
+   return edit_problem("Audio processing functions unavailable")
+  end
+  do store32(dsp+36,0)
+  do store32(dsp+40,0x3f642905)
+  do store32(dsp+44,0x3f000000)
+ end
+ let uuid=send0(send0(class_named("NSUUID"),"UUID"),"UUIDString")
+ let stage=send1(send0(dest,"URLByDeletingLastPathComponent"),"URLByAppendingPathComponent:",send1(text(".aftertone-"),"stringByAppendingString:",uuid))
+ if send4(manager,"createDirectoryAtURL:withIntermediateDirectories:attributes:error:",stage,0,0,0)==0
+  return edit_problem("Cannot create export in the destination folder")
+ end
+ let rendered=send1(stage,"URLByAppendingPathComponent:",text("01.caf"))
+ let out=edit_writer(rendered,file)
+ let ok=out!=0
+ if ok
+  if op==1
+   set ok=edit_range(file,0,out,start,endframe-start,0)
+  end
+  if op==2
+   set ok=all(edit_range(file,0,out,0,length,0),edit_range(other,0,out,0,send0(other,"length"),0))
+  end
+  if op==3
+   if send0(other,"length")>length
+    set ok=edit_range(other,file,out,0,send0(other,"length"),3)
+   else
+    set ok=edit_range(file,other,out,0,length,3)
+   end
+  end
+  if op==4
+   set ok=all(edit_range(file,0,0,0,length,1),edit_range(file,0,out,0,length,2))
+  end
+  if op==5
+   set ok=edit_range(file,0,out,0,start,0)
+  end
+ end
+ do send0(out,"release")
+ if all(ok,op==5)
+  let tail=edit_writer(send1(stage,"URLByAppendingPathComponent:",text("02.caf")),file)
+  set ok=all(tail!=0,edit_range(file,0,tail,start,length-start,0))
+  do send0(tail,"release")
+  set rendered=stage
+ end
+ if ok
+  set ok=send3(manager,"moveItemAtURL:toURL:error:",rendered,dest,0)
+ end
+ do send2(manager,"removeItemAtURL:error:",stage,0)
+ if ok==0
+  return edit_problem("Export failed")
+ end
+ let result=dictionary()
+ do put(result,"output",send0(dest,"path"))
+ do json_write(result)
+ return 0
+end

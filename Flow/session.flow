@@ -1,0 +1,160 @@
+# Main-thread session. 0 mode (0 idle, 1 recording, 2 failed cleanup),
+# 8 draft URL, 16 final URL, 24 markers, 32 playback player, 40 message, 48 saved take URL.
+fn studio_session()
+ return buffer("studio_session", 56)
+end
+
+fn session_note(message)
+ let state = studio_session()
+ let retained = send0(text(message),"retain")
+ do send0(load64(state+40),"release")
+ do store64(state+40,retained)
+ return 0
+end
+
+fn session_start()
+ let session = studio_session()
+ if load64(session) != 0
+  return 0
+ end
+ let manager = send0(class_named("NSFileManager"),"defaultManager")
+ let folder = recordings_directory(manager)
+ if any(folder==0,send4(manager,"createDirectoryAtURL:withIntermediateDirectories:attributes:error:",folder,1,0,0)==0)
+  do session_note("Music folder unavailable")
+  return 1
+ end
+ do send0(load64(session+32),"stop")
+ let formatter = send0(class_named("NSISO8601DateFormatter"),"new")
+ # Avoid paths or user labels as part of the capture identity.
+ let uid = send0(send0(class_named("NSUUID"),"UUID"),"UUIDString")
+ let safe_stamp = send2(send1(formatter,"stringFromDate:",send0(class_named("NSDate"),"date")),"stringByReplacingOccurrencesOfString:withString:",text(":"),text("-"))
+ do send0(formatter,"release")
+ let basename = send1(send1(safe_stamp,"stringByAppendingString:",text(" · ")),"stringByAppendingString:",send1(uid,"substringToIndex:",8))
+ let base = send1(folder,"URLByAppendingPathComponent:",basename)
+ let draft = send1(send1(base,"URLByAppendingPathExtension:",text("partial")),"URLByAppendingPathExtension:",text("caf"))
+ let final = send1(base,"URLByAppendingPathExtension:",text("caf"))
+ let prepared = prepare_capture(draft)
+ if prepared != 0
+  if close_capture(0) == 0
+   do send2(manager,"removeItemAtURL:error:",draft,0)
+  else
+   do store64(session,2)
+  end
+  do session_note("Capture unavailable · check system audio permission")
+  return 1
+ end
+ do store64(session+8,send0(draft,"retain"))
+ do store64(session+16,send0(final,"retain"))
+ do store64(session+24,send0(class_named("NSMutableArray"),"new"))
+ do store64(session,1)
+ do session_note("Listening to system audio")
+ do reset_history()
+ return 0
+end
+
+fn disk_frames(url)
+ let api = audio_api()
+ let disk = buffer("disk_file", 24)
+ do fill_zero(disk,24)
+ if (native_call(load64(api+104),url,1,0,disk)&4294967295) != 0
+  return 18446744073709551615
+ end
+ do store32(disk+8,8)
+ let status = native_call(load64(api+112),load64(disk),0x70636e74,disk+8,disk+16)
+ do native_call(load64(api+120),load64(disk))
+ if (status&4294967295) != 0
+  return 18446744073709551615
+ end
+ return load64(disk+16)
+end
+
+fn note_metadata(url, status, frames)
+ let audio = capture_state()
+ let session = studio_session()
+ let detail = dictionary()
+ do put(detail,"state",text(status))
+ do put(detail,"sample_rate",number(load64(audio+56)))
+ do put(detail,"frames",number(frames))
+ do put(detail,"discontinuities",number(load64(audio+80)))
+ do put(detail,"markers",load64(session+24))
+ let sidecar = send1(url,"URLByAppendingPathExtension:",text("json"))
+ return send3(json_data(detail),"writeToURL:options:error:",sidecar,1,0)
+end
+
+fn release_take(session)
+ do send0(load64(session+8),"release")
+ do send0(load64(session+16),"release")
+ do send0(load64(session+24),"release")
+ do store64(session+8,0)
+ do store64(session+16,0)
+ do store64(session+24,0)
+ return 0
+end
+
+fn session_stop()
+ let session = studio_session()
+ if load64(session) != 1
+  return 1
+ end
+ let draft = load64(session+8)
+ let final = load64(session+16)
+ let manager = send0(class_named("NSFileManager"),"defaultManager")
+ let audio = capture_state()
+ let closed = close_capture(1)
+ do store64(session,0)
+ if closed != 0
+  do store64(session,2)
+  do session_note("Capture could not close · partial CAF retained")
+  do release_take(session)
+  return 1
+ end
+ let frames = disk_frames(draft)
+ let saved = 0
+ if frames == 0
+  do send2(manager,"removeItemAtURL:error:",draft,0)
+  do session_note("No frames saved")
+ else
+  if any(frames == 18446744073709551615,send3(manager,"moveItemAtURL:toURL:error:",draft,final,0)==0)
+   do session_note("Recovery file retained in Music → Aftertone")
+  else
+   let status = "Continuous"
+   if load64(audio+88) != 0
+    set status = "Clock unverified"
+   end
+   if atomic_load64(audio+104) == 0
+    set status = "Silent"
+   end
+   if load64(audio+80) != 0
+    set status = "Gap detected"
+   end
+   if (load32(audio+48)!=0) | (atomic_load64(audio+32)!=frames)
+    set status = "Partial"
+   end
+   set saved = 1
+   do send0(load64(session+48),"release")
+   do store64(session+48,send0(final,"retain"))
+   do session_note("Recording saved to Music")
+   if note_metadata(final,status,frames) == 0
+    do session_note("Audio saved · take metadata could not be written")
+   end
+  end
+ end
+ do release_take(session)
+ do refresh_takes()
+ return saved==0
+end
+
+fn session_mark()
+ let session = studio_session()
+ if load64(session) != 1
+  return 1
+ end
+ let markers = load64(session+24)
+ if send0(markers,"count") >= 256
+  do session_note("Marker limit reached")
+  return 1
+ end
+ do send1(markers,"addObject:",number(atomic_load64(capture_state()+32)))
+ do session_note("Marker added")
+ return 0
+end
