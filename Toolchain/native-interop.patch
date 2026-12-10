@@ -1,0 +1,205 @@
+--- compiler.rf2
++++ compiler.rf2
+@@ -1066,7 +1066,7 @@
+    do require((logical_name(t) | heap_intrinsic(t)) == 0, "reserved logical/collection name")
+  do require((intrinsic_flags(t) & 1) == 0, "reserved arithmetic name")
+    do require((tmatch(t, "read_bytes") | tmatch(t, "write_bytes") | tmatch(t, "read_owned") | tmatch(t, "write_owned") | tmatch(t, "release") | tmatch(t, "buffer_reserve") | tmatch(t, "buffer_push") | tmatch(t, "buffer_get") | tmatch(t, "buffer_clear")) == 0, "reserved IO name")
+-   do require((tmatch(t,"platform_call") | tmatch(t, "clock_timebase") | tmatch(t, "mapping_store32") | tmatch(t, "mapping_read64") | tmatch(t, "vm_map_owned") | tmatch(t, "vm_unmap_owned") | tmatch(t, "vm_protect_owned") | tmatch(t, "vcpu_set_owned") | tmatch(t, "vcpu_sys_owned") | tmatch(t, "vcpu_read_owned") | tmatch(t, "vcpu_run_owned") | tmatch(t, "vcpu_cancel_owned") | tmatch(t, "vcpu_offset_owned") | tmatch(t, "vcpu_timer_owned") | tmatch(t, "vm_clock_ticks"))==0,"reserved platform name")
++   do require((tmatch(t,"platform_call") | tmatch(t,"native_call") | tmatch(t,"native_address") | tmatch(t, "clock_timebase") | tmatch(t, "mapping_store32") | tmatch(t, "mapping_read64") | tmatch(t, "vm_map_owned") | tmatch(t, "vm_unmap_owned") | tmatch(t, "vm_protect_owned") | tmatch(t, "vcpu_set_owned") | tmatch(t, "vcpu_sys_owned") | tmatch(t, "vcpu_read_owned") | tmatch(t, "vcpu_run_owned") | tmatch(t, "vcpu_cancel_owned") | tmatch(t, "vcpu_offset_owned") | tmatch(t, "vcpu_timer_owned") | tmatch(t, "vm_clock_ticks"))==0,"reserved platform name")
+    do require(record_index(t) == 0, "function collides with record")
+    set other = 0
+    while other < f
+@@ -2001,7 +2001,7 @@
+  do store64(state() + 136, 0)
+  return 0
+ end
+-# Explicit CLI-only platform imports; scalar ABI and fixed system framework only.
++# Explicit CLI-only platform imports for the trusted scalar ABI.
+ fn platform_state()
+  return buffer("platform_state",24)
+ end
+@@ -2027,11 +2027,11 @@
+  end
+  return 0
+ end
+-fn platform_object(t)
++fn platform_object(t, ordinal)
+  let i = 0
+  let n = load64(platform_state())
+  while i<n
+-  if name_equal(load64(platform_import(i)),t)
++  if name_equal(load64(platform_import(i)),t) & (load64(platform_import(i)+16)==ordinal)
+    return load64(platform_import(i)+8)
+   end
+   set i = i+1
+@@ -2040,18 +2040,30 @@
+  let obj = intern(3,t,8)
+  do store64(platform_import(n),t)
+  do store64(platform_import(n)+8,obj)
+- do store64(platform_import(n)+16,2)
++ do store64(platform_import(n)+16,ordinal)
+  do store64(platform_state(),n+1)
+  return obj
+ end
+ fn invoke_platform(depth)
+  let library = advance()
+  do require(load64(token(library))==3,"platform library literal required")
+- do require(tmatch(library,"Hypervisor"),"unsupported platform library")
++ let ordinal = 2
++ if tmatch(library,"System")
++  set ordinal = 1
++ else
++  do require(tmatch(library,"Hypervisor"),"unsupported platform library")
++ end
+  do expect(",")
+  let symbol = advance()
+  do require(load64(token(symbol))==3,"platform symbol literal required")
+- let arity = platform_arity(symbol)
++ let arity = 0
++ if ordinal==2
++  set arity = platform_arity(symbol)
++ else
++  if tmatch(symbol,"dlopen") | tmatch(symbol,"dlsym")
++   set arity = 3
++  end
++ end
+  do require(arity!=0,"unsupported platform symbol")
+  let count = 0
+  if match(",")
+@@ -2066,14 +2078,47 @@
+   do emit(4181722080|i)
+   do emit(2432713727)
+  end
+- do address(16,platform_object(symbol))
++ do address(16,platform_object(symbol,ordinal))
+  do emit(4181721616)
+  # LDR X16,[X16]; BLR X16. Imported functions follow the system scalar ABI.
+  do emit(3594453504)
+- do emit(3544186880|(31<<10))
++ if ordinal==2
++  do emit(3544186880|(31<<10))
++ end
+  do store64(state()+136,0)
+  return 0
+ end
++# Register-only integer/pointer calls, up to eight C ABI arguments.
++fn invoke_native(depth)
++ do scalar_expression(1,depth+1)
++ do push()
++ let count = 0
++ if match(",")
++  do advance()
++  set count = arguments(depth,0)
++ end
++ do expect(")")
++ while count!=0
++  set count = count-1
++  do emit(4181722080|count)
++  do emit(2432713727)
++ end
++ do emit(4181722096)
++ do emit(2432713727)
++ do emit(3594453504)
++ do store64(state()+136,0)
++ return 0
++end
++fn platform_uses_hypervisor()
++ let i = 0
++ while i<load64(platform_state())
++  if load64(platform_import(i)+16)==2
++   return 1
++  end
++  set i = i+1
++ end
++ return 0
++end
+ fn bind_byte(v)
+  let n = load64(platform_state()+8)
+  do require(n<16384,"platform bind bound")
+@@ -2562,7 +2607,27 @@
+  if tmatch(name,"platform_call")
+   do require(load64(state()+200)==0,"calls forbidden while view is live")
+   return invoke_platform(depth)
++ end
++ if tmatch(name,"native_call")
++  do require(load64(state()+200)==0,"calls forbidden while view is live")
++  return invoke_native(depth)
+  end
++ if tmatch(name,"native_address")
++  do require(load64(state()+200)==0,"calls forbidden while view is live")
++  let callback = function_index(advance())
++  do expect(")")
++  do require(load64(function_result(callback))==0,"native callback requires scalar return")
++  let index = 0
++  while index<load64(ftable(callback)+8)
++   do require(load64(local_type(callback,index))==0,"native callback requires scalar parameters")
++   set index = index+1
++  end
++  do require(load64(reuse_state())==0,"native callback requires a full build")
++  do fix(4,load64(ftable(callback)+40))
++  do emit(268435456)
++  do store64(state()+136,0)
++  return 0
++ end
+  if tmatch(name, "all") | tmatch(name, "any") | tmatch(name, "not")
+   return invoke_logic(name, depth)
+  end
+@@ -3850,8 +3915,13 @@
+     do require((target + 1048576) - off < 2097152, "conditional branch range")
+     set w = load32(code + off) | (((delta >> 2) & 524287) << 5)
+    else
+-    do require((target + 134217728) - off < 268435456, "branch range")
+-    set w = load32(code + off) | ((delta >> 2) & 67108863)
++    if kind==4
++     do require((target + 1048576) - off < 2097152,"callback address range")
++     set w = load32(code+off) | ((delta&3)<<29) | (((delta>>2)&524287)<<5)
++    else
++     do require((target + 134217728) - off < 268435456, "branch range")
++     set w = load32(code + off) | ((delta >> 2) & 67108863)
++    end
+    end
+    do store32(code + off, w)
+   end
+@@ -4268,7 +4338,7 @@
+  let binds = platform_bindings()
+  let filedata = image_file_data_size(datasize)
+  let total_commands = 10
+- if load64(platform_state())!=0
++ if platform_uses_hypervisor()
+   set total_commands = 11
+  end
+  do append32(4277009103)
+@@ -4308,7 +4378,7 @@
+  do append32(917504)
+  do append32(1703936)
+  do append32(0)
+- if load64(platform_state())!=0
++ if platform_uses_hypervisor()
+   do append32(12)
+   do append32(112)
+   do append32(24)
+@@ -5637,7 +5707,7 @@
+ # VM owners are noncopyable function-local resources; parent relations are static.
+ fn emit_vm_api(symbol)
+  let t = add_token(3, symbol, length(symbol), 0)
+- do address(16, platform_object(t))
++ do address(16, platform_object(t,2))
+  do emit(4181721616)
+  do emit(3594453504)
+  do emit(3544186880 | (31 << 10))
+@@ -5818,14 +5888,7 @@
+ 
+ fn emit_clock_api(symbol)
+  let t = add_token(3, symbol, length(symbol), 0)
+- let obj = platform_object(t)
+- let i = 0
+- while i < load64(platform_state())
+-  if load64(platform_import(i) + 8) == obj
+-   do store64(platform_import(i) + 16, 1)
+-  end
+-  set i = i + 1
+- end
++ let obj = platform_object(t,1)
+  do address(16, obj)
+  do emit(4181721616)
+  do emit(3594453504)
