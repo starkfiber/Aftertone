@@ -1,0 +1,354 @@
+profile RF2_SYSTEM_A64_V1
+
+fn library(path)
+ return platform_call("System", "dlopen", path, 2)
+end
+
+fn symbol(handle, name)
+ return platform_call("System", "dlsym", handle, name)
+end
+
+# Only integer, pointer, and void Objective-C calls are used here.
+fn selector(name)
+ return native_call(load64(objc_api()+8), name)
+end
+
+fn class_named(name)
+ return native_call(load64(objc_api()+16), name)
+end
+
+fn objc_api()
+ return buffer("objc_api", 24)
+end
+
+fn send0(object, method)
+ return native_call(load64(objc_api()), object, selector(method))
+end
+
+fn send1(object, method, a)
+ return native_call(load64(objc_api()), object, selector(method), a)
+end
+
+fn send2(object, method, a, b)
+ return native_call(load64(objc_api()), object, selector(method), a, b)
+end
+
+fn send3(object, method, a, b, c)
+ return native_call(load64(objc_api()), object, selector(method), a, b, c)
+end
+
+fn send4(object, method, a, b, c, d)
+ return native_call(load64(objc_api()), object, selector(method), a, b, c, d)
+end
+
+fn text(utf8)
+ return send1(class_named("NSString"), "stringWithUTF8String:", utf8)
+end
+
+fn dialog(title, message, primary, alternate)
+ let alert = send0(class_named("NSAlert"), "new")
+ do send1(alert, "setMessageText:", text(title))
+ do send1(alert, "setInformativeText:", text(message))
+ do send1(alert, "addButtonWithTitle:", text(primary))
+ if alternate != 0
+  do send1(alert, "addButtonWithTitle:", text(alternate))
+ end
+ do send1(send0(alert, "window"), "setTitle:", text("Aftertone"))
+ let result = send0(alert, "runModal")
+ do send0(alert, "release")
+ return result
+end
+
+fn audio_api()
+ return buffer("audio_api", 128)
+end
+
+fn bind_audio(core, toolbox)
+ let api = audio_api()
+ do store64(api, symbol(core, "AudioHardwareCreateProcessTap"))
+ do store64(api+8, symbol(core, "AudioObjectGetPropertyData"))
+ do store64(api+16, symbol(core, "AudioHardwareCreateAggregateDevice"))
+ do store64(api+24, symbol(core, "AudioDeviceCreateIOProcID"))
+ do store64(api+32, symbol(core, "AudioDeviceStart"))
+ do store64(api+40, symbol(core, "AudioDeviceStop"))
+ do store64(api+48, symbol(core, "AudioDeviceDestroyIOProcID"))
+ do store64(api+56, symbol(core, "AudioHardwareDestroyAggregateDevice"))
+ do store64(api+64, symbol(core, "AudioHardwareDestroyProcessTap"))
+ do store64(api+72, symbol(toolbox, "ExtAudioFileCreateWithURL"))
+ do store64(api+80, symbol(toolbox, "ExtAudioFileSetProperty"))
+ do store64(api+88, symbol(toolbox, "ExtAudioFileWriteAsync"))
+ do store64(api+96, symbol(toolbox, "ExtAudioFileDispose"))
+ let offset = 0
+ while offset < 104
+  if load64(api+offset) == 0
+   return 1
+  end
+  set offset = offset+8
+ end
+ return 0
+end
+
+# Capture state layout. The control thread reads callback fields only after the
+# audio device stops and detaches its IOProc.
+# 0 tap, 4 aggregate, 8 IOProc, 16 file, 24 writer, 32 frames,
+# 40 bytes per frame per buffer, 44 buffer count, 48 write error, 52 signal.
+fn capture_state()
+ return buffer("capture_state", 56)
+end
+
+fn capture_callback(device, now, input, input_time, output, output_time, state)
+ if any(input == 0, state == 0)
+  return 0
+ end
+ if any(load32(state+48) != 0, load32(input) == 0)
+  return 0
+ end
+ let count = load32(state+44)
+ let frame_bytes = load32(state+40)
+ let byte_count = load32(input+12)
+ if byte_count == 0
+  return 0
+ end
+ if any(load32(input) != count, (byte_count & (frame_bytes-1)) != 0)
+  do store32(state+48, 1)
+  return 0
+ end
+ let channel = 0
+ while channel < count
+  let descriptor = input+8+channel*16
+  if any(load64(descriptor+8) == 0, load32(descriptor+4) != byte_count)
+   do store32(state+48, 1)
+   return 0
+  end
+  set channel = channel+1
+ end
+ let frames = byte_count // frame_bytes
+ let status = native_call(load64(state+24), load64(state+16), frames, input)
+ if (status & 4294967295) != 0
+  do store32(state+48, status)
+  return 0
+ end
+ if load32(state+52) == 0
+  let samples = load64(input+16)
+  let offset = 0
+  while all(offset < byte_count, load32(state+52) == 0)
+   if (load32(samples+offset) & 2147483647) != 0
+    do store32(state+52, 1)
+   end
+   set offset = offset+4
+  end
+ end
+ do store64(state+32, load64(state+32)+frames)
+ return 0
+end
+
+fn aggregate_properties(description)
+ let array = class_named("NSArray")
+ let dictionary = class_named("NSDictionary")
+ let tap = send2(dictionary, "dictionaryWithObject:forKey:", send0(send0(description, "UUID"), "UUIDString"), text("uid"))
+ let taps = send1(array, "arrayWithObject:", tap)
+ let keys = buffer("aggregate_keys", 32)
+ let values = buffer("aggregate_values", 32)
+ do store64(keys, text("name"))
+ do store64(keys+8, text("uid"))
+ do store64(keys+16, text("private"))
+ do store64(keys+24, text("taps"))
+ do store64(values, text("Aftertone capture"))
+ do store64(values+8, send0(send0(class_named("NSUUID"), "UUID"), "UUIDString"))
+ do store64(values+16, send1(class_named("NSNumber"), "numberWithBool:", 1))
+ do store64(values+24, taps)
+ return send3(dictionary, "dictionaryWithObjects:forKeys:count:", values, keys, 4)
+end
+
+fn prepare_capture(destination)
+ let api = audio_api()
+ let state = capture_state()
+ do fill_zero(state, 56)
+ let description = send1(send0(class_named("CATapDescription"), "alloc"), "initStereoGlobalTapButExcludeProcesses:", send0(class_named("NSArray"), "array"))
+ if description == 0
+  return 1
+ end
+ do send1(description, "setPrivate:", 1)
+ do send1(description, "setName:", text("Aftertone"))
+ let status = native_call(load64(api), description, state)
+ if (status & 4294967295) != 0
+  do send0(description, "release")
+  return 2
+ end
+ let properties = aggregate_properties(description)
+ do send0(description, "release")
+
+ # Read kAudioTapPropertyFormat ('tfmt') from the private tap.
+ let property = buffer("tap_format_property", 12)
+ let size = buffer("tap_format_size", 4)
+ let format = buffer("tap_format", 40)
+ do store32(property, 0x74666d74)
+ do store32(property+4, 0x676c6f62)
+ do store32(property+8, 0)
+ do store32(size, 40)
+ set status = native_call(load64(api+8), load32(state), property, 0, 0, size, format)
+ if (status & 4294967295) != 0
+  return 3
+ end
+ let flags = load32(format+12)
+ let planar = (flags >> 5) & 1
+ let bytes = 8-planar*4
+ if (load32(size) != 40) | (load32(format+8) != 0x6c70636d) | ((flags & 3) != 1) | (load32(format+20) != 1) | (load32(format+24) != bytes) | (load32(format+28) != 2) | (load32(format+32) != 32)
+  return 4
+ end
+ do store32(state+40, bytes)
+ do store32(state+44, 1+planar)
+
+ set status = native_call(load64(api+16), properties, state+4)
+ if (status & 4294967295) != 0
+  return 5
+ end
+ # The file ASBD is interleaved stereo Float32, at the input sample rate.
+ let file_format = buffer("caf_format", 40)
+ do fill_zero(file_format, 40)
+ do store64(file_format, load64(format))
+ do store32(file_format+8, 0x6c70636d)
+ do store32(file_format+12, 9)
+ do store32(file_format+16, 8)
+ do store32(file_format+20, 1)
+ do store32(file_format+24, 8)
+ do store32(file_format+28, 2)
+ do store32(file_format+32, 32)
+ set status = native_call(load64(api+72), destination, 0x63616666, file_format, 0, 0, state+16)
+ if (status & 4294967295) != 0
+  return 6
+ end
+ set status = native_call(load64(api+80), load64(state+16), 0x63666d74, 40, format)
+ if (status & 4294967295) != 0
+  return 7
+ end
+ let writer = load64(api+88)
+ do store64(state+24, writer)
+ set status = native_call(writer, load64(state+16), 0, 0)
+ if (status & 4294967295) != 0
+  return 8
+ end
+ set status = native_call(load64(api+24), load32(state+4), native_address(capture_callback), state, state+8)
+ if (status & 4294967295) != 0
+  return 9
+ end
+ set status = native_call(load64(api+32), load32(state+4), load64(state+8))
+ if (status & 4294967295) != 0
+  return 10
+ end
+ return 0
+end
+
+fn close_capture(started)
+ let api = audio_api()
+ let state = capture_state()
+ let aggregate = load32(state+4)
+ let proc = load64(state+8)
+ let status = 0
+ let detached = 0
+ let removed = 0
+ if proc != 0
+  if started
+   set status = native_call(load64(api+40), aggregate, proc) & 4294967295
+  end
+  set detached = native_call(load64(api+48), aggregate, proc) & 4294967295
+ end
+ if aggregate != 0
+  set removed = native_call(load64(api+56), aggregate) & 4294967295
+ end
+ if (proc != 0) & (detached != 0) & (removed != 0)
+  # The callback may still hold the file. The process must exit.
+  return 1
+ end
+ if load32(state) != 0
+  do native_call(load64(api+64), load32(state))
+ end
+ if load64(state+16) != 0
+  let flushed = native_call(load64(api+96), load64(state+16)) & 4294967295
+  set status = status | flushed
+ end
+ return status | detached | removed
+end
+
+fn record()
+ let manager = send0(class_named("NSFileManager"), "defaultManager")
+ let folders = send2(manager, "URLsForDirectory:inDomains:", 18, 1)
+ let music = send0(folders, "firstObject")
+ let directory = send1(music, "URLByAppendingPathComponent:", text("Aftertone"))
+ if any(directory == 0, send4(manager, "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", directory, 1, 0, 0) == 0)
+  do dialog("Folder unavailable", "Aftertone could not open its recording folder in Music.", "Done", 0)
+  return 1
+ end
+ let uid = send0(send0(class_named("NSUUID"), "UUID"), "UUIDString")
+ let draft = send1(send1(send1(directory, "URLByAppendingPathComponent:", uid), "URLByAppendingPathExtension:", text("partial")), "URLByAppendingPathExtension:", text("caf"))
+ let final = send1(send1(directory, "URLByAppendingPathComponent:", uid), "URLByAppendingPathExtension:", text("caf"))
+ let prepared = prepare_capture(draft)
+ if prepared != 0
+  let cleanup = close_capture(0)
+  if cleanup == 0
+   do send2(manager, "removeItemAtURL:error:", draft, 0)
+  end
+  let error_line = buffer("capture_error_line", 3)
+  do store8(error_line, 48+(prepared//10))
+  do store8(error_line+1, 48+(prepared-(prepared//10)*10))
+  do store8(error_line+2, 10)
+  do write(2, "Capture setup stage: ", 21)
+  do write(2, error_line, 3)
+  do dialog("Could not start recording", "Check the output device and system audio recording permission.", "Done", 0)
+  return 2
+ end
+ do dialog("Recording system audio", "Play audio on your Mac. Aftertone saves the stereo mix as 32-bit float CAF.", "Stop and Save", 0)
+ let closed = close_capture(1)
+ let state = capture_state()
+ if closed != 0
+  do dialog("Could not finalize recording", "A partial CAF may be available in Music → Aftertone.", "Done", 0)
+  return 3
+ end
+ if load64(state+32) == 0
+  do send2(manager, "removeItemAtURL:error:", draft, 0)
+  do dialog("No frames captured", "Play system audio while recording and check system audio recording permission.", "Done", 0)
+  return 4
+ end
+ if send3(manager, "moveItemAtURL:toURL:error:", draft, final, 0) == 0
+  do dialog("Could not rename the take", "The partial CAF is in Music → Aftertone.", "Done", 0)
+  return 5
+ end
+ if load32(state+48) != 0
+  do dialog("Partial recording saved", "The audio writer stopped early. The CAF is in Music → Aftertone.", "Done", 0)
+  return 6
+ end
+ if load32(state+52) == 0
+  do dialog("Silent recording saved", "The CAF is in Music → Aftertone.", "Done", 0)
+  return 0
+ end
+ do dialog("Recording saved", "The CAF is in Music → Aftertone.", "Done", 0)
+ return 0
+end
+
+fn main(argc, argv)
+ let appkit = library("/System/Library/Frameworks/AppKit.framework/AppKit")
+ let objc = library("/usr/lib/libobjc.A.dylib")
+ let core = library("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+ let toolbox = library("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
+ if (appkit == 0) | (objc == 0) | (core == 0) | (toolbox == 0)
+  return 20
+ end
+ let api = objc_api()
+ do store64(api, symbol(objc, "objc_msgSend"))
+ do store64(api+8, symbol(objc, "sel_registerName"))
+ do store64(api+16, symbol(objc, "objc_getClass"))
+ if (load64(api) == 0) | (load64(api+8) == 0) | (load64(api+16) == 0) | (bind_audio(core, toolbox) != 0)
+  return 21
+ end
+ let pool = send0(class_named("NSAutoreleasePool"), "new")
+ let app = send0(class_named("NSApplication"), "sharedApplication")
+ do send1(app, "setActivationPolicy:", 0)
+ do send0(app, "finishLaunching")
+ do send1(app, "activateIgnoringOtherApps:", 1)
+ let result = 0
+ if dialog("Aftertone", "Record the sound playing on this Mac.", "Start Recording", "Quit") == 1000
+  set result = record()
+ end
+ do send0(pool, "drain")
+ return result
+end
