@@ -1,0 +1,31 @@
+profile RF2_SYSTEM_A64_V1
+
+# Darwin qsort calls this RiverFlow function through the C ABI.
+fn compare(left, right)
+ if load32(left) < load32(right)
+  return 4294967295
+ end
+ return load32(left) > load32(right)
+end
+
+fn main(argc, argv)
+ let system = platform_call("System", "dlopen", "/usr/lib/libSystem.B.dylib", 2)
+ if system == 0
+  return 1
+ end
+ let sort = platform_call("System", "dlsym", system, "qsort")
+ if sort == 0
+  return 2
+ end
+ let values = buffer("test_values", 16)
+ do store32(values, 7)
+ do store32(values+4, 2)
+ do store32(values+8, 0)
+ do store32(values+12, 2)
+ do native_call(sort, values, 4, 4, native_address(compare))
+ if (load32(values) != 0) | (load32(values+4) != 2) | (load32(values+8) != 2) | (load32(values+12) != 7)
+  return 3
+ end
+ do write(1, "Native call and reverse callback passed.\n", 40)
+ return 0
+end
